@@ -1,0 +1,13 @@
+#!/bin/sh
+# og launcher: finds a Python 3 that runs (on Windows the Microsoft Store "python3" stub is on PATH but is not Python)
+# and runs og isolated (-I: nothing beside the program, and nothing in the folder og is run from, is ever imported).
+here="$(cd "$(dirname "$0")" && pwd)"
+for py in python3 python py; do
+  if "$py" -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+    if [ -f "$here/og.pyz" ]; then exec "$py" -I "$here/og.pyz" "$@"; fi
+    cd_here="$here" exec "$py" -I -c 'import os, sys; sys.path.insert(0, os.environ["cd_here"]); from opengoat.__main__ import main; sys.exit(main())' "$@"
+  fi
+done
+echo "REFUSED: og needs Python 3.9 or newer and found none that runs
+  fix: install Python 3 from python.org or your package manager, check that 'python3 -c 1' works, then run og again" >&2
+exit 1
