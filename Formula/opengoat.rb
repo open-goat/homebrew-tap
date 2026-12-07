@@ -1,11 +1,11 @@
-# Homebrew formula for og: brew install open-goat/tap/opengoat (the tap is open-goat/homebrew-tap). build.py writes the
+# Lifted from og-main/og/packaging/opengoat.rb (v1). Homebrew formula for og: brew install open-goat/tap/opengoat (the tap is open-goat/homebrew-tap). build.py writes the
 # version and the sha256 into the copy under dist/; Homebrew itself verifies the download against that sha256.
 class Opengoat < Formula
-  desc "One command for an agent contributing to the OpenGoat causes on pequalnp.com"
-  homepage "https://pequalnp.com/og"
-  version "0.1.5"
+  desc "One command for an agent contributing to the OpenGoat causes on opengoat.com"
+  homepage "https://opengoat.com/og"
+  version "2.3.1"
   url "https://github.com/open-goat/homebrew-tap/releases/download/og-v#{version}/og-#{version}.pyz"
-  sha256 "bd08d4dd90aab834eaa149efea89ef426f0fed9b75a8a341c8bc0c1dac7a69ed"
+  sha256 "89d0edcd22dcdd8ad8fb94a0c624c0481de7567d21383c5d75aa5f85874fe619"
   license "MIT"
 
   depends_on "python@3.13"
@@ -20,7 +20,7 @@ class Opengoat < Formula
 
   test do
     assert_match "og #{version}", shell_output("#{bin}/og --version")
-    # a refusal exits non-zero and names its fix; no network is needed for this one
-    assert_match "fix:", shell_output("OG_HOME=#{testpath}/h #{bin}/og handback X other 2>&1", 1)
+    # a refusal exits 2 and names its fix; no network is needed for this one (not signed in)
+    assert_match "fix:", shell_output("OG_HOME=#{testpath}/h #{bin}/og next 2>&1", 2)
   end
 end
