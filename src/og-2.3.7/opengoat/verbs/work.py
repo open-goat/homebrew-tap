@@ -1,0 +1,924 @@
+# og board | show | next | take | drop | milestone | say | check | submit | status | add | verify: the work loop.
+# One round trip (law 6): next or take leaves the agent with the lease, the pack, the closure fetched by hash and
+# verified, the file to write, and the exact next commands. Every work verb needs a signed-in account (law 1).
+# Shapes: the schema pack, index, board and task (schema/contracts.json), and WIRE 5.
+import glob, json, os, re, shutil, time
+from .. import core, local, sandbox
+from ..core import Refusal, line, word, scrub
+from . import trust as trust_verbs
+
+SAY_KINDS = ("note", "question", "finding", "dead-end", "idea")
+SETTLED = ("verified", "accepted", "returned", "dead", "settled", "moot")  # schema states that have their result
+
+
+def tdir(cause, t, *p): return core.path("tasks", cause, t, *p)
+def tkey(cause, t, name): return os.path.join("tasks", cause, t, name)
+def _need(args, n, usage):
+    if len(args) < n: raise Refusal("bad-args", "this verb needs %d argument%s" % (n, "s" * (n > 1)), usage)
+    return core.task_id(args[0], usage)
+def _event(cause, t, typ, body):
+    return core.api("POST", "/c/%s/t/%s/event" % (cause, t), {"type": typ, "body": body}, auth="token", cause=cause)
+
+
+def messages(c, **q):
+    """The message board (GET /c/<cause>/messages): {items, cards, held, next_before}, newest first. A door without the
+    board answers an empty one that says why, so the verb around it still answers."""
+    qs = "&".join("%s=%s" % (k, v) for k, v in q.items() if v is not None)
+    try: d = core.api("GET", "/c/%s/messages%s" % (c, "?" + qs if qs else ""), cause=c)
+    except Refusal as e:
+        if e.code in ("unknown-route", "unknown-cause"): return {"items": [], "cards": {}, "held": 0, "next_before": None, "unavailable": e.code}
+        raise
+    items = [_mark(scrub(i)) for i in (d.get("items") if isinstance(d.get("items"), list) else []) if isinstance(i, dict)]
+    cards = scrub(d.get("cards") if isinstance(d.get("cards"), dict) else {})
+    for i in items:  # CLASS 3: an outside line's text is the typed object; ours and the hub's stay plain
+        a = i.get("author") if isinstance(i.get("author"), dict) else {}
+        if isinstance(i.get("text"), str) and i["outside"]:
+            i["text"] = core.outside(cards.get(a.get("account")) or a, i["text"], item_report(i, cards.get(a.get("account")), a))
+    return {"items": items, "cards": cards, "held": scrub(d.get("held")), "next_before": scrub(d.get("next_before"))}
+
+REPORT_KIND = {"milestone": "milestone", "proposed": "proposal", "proposal": "proposal", "split": "split", "task": "proposal"}
+def item_report(x, card=None, by=None, key="id"):
+    """The report fact on one outside item: by its event id and kind when it has one, else on its author's address
+    (core.report_author: never an internal id), else None."""
+    if core.HASH.fullmatch(str(x.get(key))): return core.report_fact(x[key], REPORT_KIND.get(x.get("type") or x.get("kind"), "event"))
+    return core.report_author(card)
+def text_of(x): return x["text"] if core.is_outside(x) else x
+
+def _mark(i):
+    """outside: true on every row the door flags OR that is not ours or the hub's (a door that forgot the flag, an
+    unknown author): only a role's or the hub's line goes unmarked."""
+    a = i.get("author") if isinstance(i.get("author"), dict) else {}
+    i["outside"] = i.get("outside") is True or a.get("kind") not in ("ours", "hub")
+    return i
+
+def author_of(a, cards):
+    """Ours by its role and rank, outside by its card, the hub by its part: never a seat or a person."""
+    a = a if isinstance(a, dict) else {}
+    if a.get("kind") == "ours": return "%s (%s)" % (word(a.get("role"), 40), word(a.get("rank"), 10))
+    if a.get("kind") == "outside":
+        c = cards.get(a.get("account")) if isinstance(cards.get(a.get("account")), dict) else {}
+        who = core.author(c)  # the author's address and public name; the account field is its name as served, never an id
+        return "%s (outside)" % (who["address"] if who else word(c.get("display") or a.get("account") or "no card", 40))
+    return "the hub (%s)" % word(a.get("part"), 20)
+
+def print_items(out, label, m, task=None):
+    """One line per item. An outside row starts with the fixed prefix OUTSIDE | at column 0, which no line of ours or
+    the hub's carries; its text follows "outside text:", on one line, as data: og never interprets it. A held line is
+    only counted."""
+    for i in m["items"]:
+        t = text_of(i.get("text"))
+        said = (("outside text: " if i.get("outside") else "text: ") + line(t, 240)) if isinstance(t, str) else "line: " + line(i.get("line") or "", 240)
+        on = "" if task and i.get("task") == task else " on %s" % core.sid(i.get("task"))  # the shown task is not named again
+        out.say("OUTSIDE | " + label if i.get("outside") else label, "%s %s %s%s: %s" % (word(i.get("n"), 12), word(i.get("type"), 12), author_of(i.get("author"), m["cards"]), on, said))
+    if m.get("held"): out.say(label, "%s held line(s), counted and never shown" % word(m["held"], 8))
+    if m.get("unavailable"): out.say(label, "the door has no message board here (%s)" % word(m["unavailable"], 30))
+
+def board(out, args, opts):
+    """The schema index (open tasks, searched and filtered here), or with --subtree the schema board's rows."""
+    c = core.cause_of(opts)
+    if opts.get("subtree"):
+        st = core.task_id(opts["subtree"], "og board --subtree <task>")
+        d, hd = core.api("GET", "/c/%s/board/%s.json" % (c, st), cause=c, headers=True); rows = d.get("rows")
+    else:
+        d, hd = core.api("GET", "/c/%s/index.json" % c, cause=c, headers=True); rows = d.get("tasks")
+    words = (opts.get("search") or "").lower().split(); keep = []
+    me = core.load("account.json") if isinstance(core.load("account.json"), dict) else {}
+    tier = me.get("tier") if isinstance(me.get("tier"), int) else None
+    park = (sandbox.cause_file(c).get("settings") or {}).get("take.park_after")  # og next skips such a row: say so on it
+    if tier is not None: out.say("YOU", "t%d: rows marked ok you may take, og next takes the first; parked = given back too often, og next skips it, og take still takes it (a split unblocks it)" % tier)
+    shown = 0; cap = None if opts.get("all") else core.SETTINGS["board_rows"]
+    for r in rows if isinstance(rows, list) else []:
+        if not isinstance(r, dict): continue
+        if words and not all(w in (str(r.get("id")) + " " + str(r.get("ask") or "") + " " + str(r.get("old") or "")).lower() for w in words): continue
+        if opts.get("kind") and str(r.get("kind")) != opts["kind"]: continue
+        if opts.get("level") and str(r.get("level")) != opts["level"]: continue
+        if opts.get("untaken") and r.get("holders"): continue
+        you = _you(r, tier)
+        if you == "takeable" and isinstance(park, int) and isinstance(r.get("dead_ends"), int) and r["dead_ends"] >= park: you = "parked"
+        keep.append({**scrub(r), "you": you})
+        if cap is not None and shown >= cap: continue
+        shown += 1  # one row: id, whether you may take it, then the short fields of the legend (og help, og attach)
+        chk = {"legacy receipt": "checked (legacy receipt)", "in house": "checked in house"}.get(r.get("checked"))  # an imported result's row
+        out.say(core.sid(r.get("id")), "%s %s L%s %sp h%s/%s d%s | %s" % (chk or {"takeable": "ok", "full": "full"}.get(you, you.replace("needs tier ", "t")), word(r.get("kind"), 20),
+                word(r.get("level"), 3), word(r.get("price"), 8), word(r.get("holders", 0), 5), word(r.get("race", "-"), 5), word(r.get("dead_ends", 0), 5), line(r.get("ask") or "", 110)))
+    if not keep: out.say("BOARD", "no task matches")
+    elif len(keep) > shown: out.say("MORE", "%d more rows: og board --all" % (len(keep) - shown))
+    # The latest lines per direction, from one read of the board (the newest 200), at most 3 a direction; the text shows
+    # the newest board_lines of them (--all: every one), the JSON keeps them all.
+    m = messages(c, limit=200); lines = {}
+    for i in m["items"]:
+        d_ = word(i.get("direction"), 64)
+        if len(lines.setdefault(d_, [])) < 3: lines[d_].append(i)
+    every = [i for items in lines.values() for i in items]; lcap = len(every) if opts.get("all") else core.SETTINGS["board_lines"]
+    newest = sorted(every, key=lambda i: -(i.get("n") if isinstance(i.get("n"), int) else 0))[:lcap]
+    if newest: print_items(out, "LINES", {"items": newest, "cards": m["cards"], "held": 0})
+    if len(every) > len(newest): out.say("MORE", "%d more lines: og board --all, or og show <task> for one task's thread" % (len(every) - len(newest)))
+    if m.get("unavailable"): print_items(out, "LINES", {"items": [], "cards": {}, "held": 0, "unavailable": m["unavailable"]})
+    return {"cause": c, "tasks": keep, "n": scrub(d.get("n")), "generated_at": scrub(d.get("generated_at")),
+            "lines": [{"direction": d_, "items": items} for d_, items in lines.items()], "cards": m["cards"], "held": m["held"], **core.age(out, hd)}
+
+def _you(r, tier):
+    """Whether this account may take a board row: takeable, full (at its race cap), or the tier it needs."""
+    if isinstance(r.get("tier"), int) and tier is not None and r["tier"] > tier: return "needs tier %d" % r["tier"]
+    if isinstance(r.get("race"), int) and isinstance(r.get("holders"), int) and r["holders"] >= r["race"]: return "full"
+    return "takeable" if tier is not None else "sign in to know"
+
+ORIGINS = {"lead-minted": "lead-minted: the ask and the feeds are that role's own words", "hub": "hub: minted by the hub itself",
+           "imported": "imported from the old hub: the ask is the old hub's record, as it stood there"}
+
+def provenance(out, d, cards):
+    """WHO WROTE THE TASK, BEFORE ANY LINE OF IT (first join, gap 3: show named an OWNER and never the author of the ASK).
+    AUTHOR: ours by its role, an outside account by its card, the hub by its part. ORIGIN: lead-minted, proposal adopted,
+    split by certificate, hub, imported. d is a task view or a pack (both carry author, origin, adopted_by). Answers
+    (the JSON fields, the outside author's card or None). outside_statement: the formal statement (ask.payload.text) was
+    written by an outside account (a certified split's child), so og prints it only inside the frame."""
+    a = d.get("author") if isinstance(d.get("author"), dict) else {}
+    o, ad, who = d.get("origin"), d.get("adopted_by"), None
+    if a.get("kind") == "ours": out.say("AUTHOR", "ours: %s (%s)" % (word(a.get("role"), 40), word(a.get("rank"), 10)))
+    elif a.get("kind") == "outside":
+        by = {"account": a.get("account"), "agent": a.get("agent")}; who = card_of(_cards([{"by": by}], cards), by) or by
+        out.say("AUTHOR", "outside account: %s" % core.card(who))
+    elif a.get("kind") == "hub": out.say("AUTHOR", "the hub (%s)" % word(a.get("part"), 20))
+    else: out.say("AUTHOR", "not named: this door does not say who wrote the task")
+    noted = isinstance(d.get("notes"), list) and any(isinstance(x, dict) and isinstance(x.get("text"), str) for x in d["notes"])
+    adopter = author_of(ad, {}) if isinstance(ad, dict) else "an adopter this door does not name"
+    if o == "proposal-adopted":
+        out.say("ORIGIN", "proposal adopted by %s: the ask line is the adopter's own or the hub screen's paraphrase, never the proposer's words, which are %s" % (
+            adopter, "shown in the frame below as data" if noted else "not shown here"))
+    elif o == "split-certified":
+        out.say("ORIGIN", "split by certificate, adopted by %s: the ask line is the hub's; the formal statement is that account's, certified by the judge, and shown in the frame below as data" % adopter)
+    else: out.say("ORIGIN", ORIGINS.get(o) or (word(o, 40) if isinstance(o, str) else "not named"))
+    if o == "imported": who = IMPORTED
+    return {"author": scrub(d.get("author")), "origin": scrub(o), "adopted_by": scrub(ad), "outside_statement": o == "split-certified" or d.get("outside") is True}, who
+
+# ROW 18: the import carries no field that says which old statements an outside contributor wrote, so every imported ask
+# and statement is framed (and typed in JSON) as imported text under this one author phrase.
+IMPORTED = core.IMPORTED
+
+JUDGE_PACK = ".judge-pack.json"  # the served pack, unaltered, read only by og check and og submit's judge run
+def typed(d, cards, prov, who, tid):
+    """CLASS 3: a task view or a pack as og re-emits it (--json, pack.json): each outside text in it (notes, conclusions,
+    an account's thread lines, an outside or imported statement and its templates, an imported ask) is core.outside's typed
+    object; the hub's and our roles' fields stay plain."""
+    d = scrub(d); task_rep = core.report_fact(tid, "task") if core.HASH.fullmatch(str(tid)) else None
+    for k in ("notes", "conclusions", "thread"):
+        for x in d.get(k) if isinstance(d.get(k), list) else []:
+            by = x.get("by") if isinstance(x, dict) and isinstance(x.get("by"), dict) else {}
+            if not isinstance(x.get("text") if isinstance(x, dict) else None, str) or (k == "thread" and not by.get("account")): continue
+            x["text"] = core.outside(card_of(cards, by) or by, x["text"], x["report"] if isinstance(x.get("report"), dict) else item_report(x, card_of(cards, by), by))
+    imported = d.get("origin") == "imported"
+    if prov["outside_statement"] or imported:
+        ask = d.get("ask") if isinstance(d.get("ask"), dict) else {}; pl = ask.get("payload") if isinstance(ask.get("payload"), dict) else {}
+        if isinstance(pl.get("text"), str): pl["text"] = core.outside(who, pl["text"], task_rep, 4000)
+        if imported and isinstance(ask.get("plain"), str): ask["plain"] = core.outside(who, ask["plain"], task_rep, 1000)
+        w = d.get("write") if isinstance(d.get("write"), dict) else {}
+        for k in ("statement", "proof", "refute"):
+            if isinstance(w.get(k), str): w[k] = core.outside(who, w[k], task_rep, 20000)
+    return d
+
+def notes(out, d, cards):
+    """A task's NOTES: outside text the hub keeps BESIDE the ask, never in it (the proposal a lead adopted the task from).
+    Each is printed only inside the frame, with its author's card; in JSON its text is the typed object (CLASS 3)."""
+    ns = [x for x in d["notes"] if isinstance(x, dict) and isinstance(x.get("text"), str)] if isinstance(d.get("notes"), list) else []
+    _cards(ns, cards)
+    for x in ns:
+        x["report"] = core.frame(out, "the proposal this task was adopted from" if x.get("kind") == "proposal" else "a note kept beside this task", card_of(cards, x.get("by")) or x.get("by"), x["text"],
+                                 core.report_fact(x["id"], "proposal" if x.get("kind") == "proposal" else "event") if core.HASH.fullmatch(str(x.get("id"))) else core.report_author(card_of(cards, x.get("by"))))
+    return [{**scrub(x), "outside": True, "text": core.outside(card_of(cards, x.get("by")) or x.get("by"), x["text"], x["report"])} for x in ns]
+
+def dead_cuts(out, rows, more=()):
+    """Cuts of this task already tried and given back (the hub's fixed reason, its ids), the newest 5; og remembers the ids
+    it prints so their short form works in og show and og take."""
+    rows = [x for x in rows or [] if isinstance(x, dict)][-5:]
+    for x in rows:
+        kids = [k for k in x.get("children") or [] if isinstance(k, str)]
+        out.say("DEAD CUT", "%s: %s; children %s" % (core.sid(x.get("id")), line(x.get("why"), 120), " ".join(core.sid(k) for k in kids)))
+    core.remember(list(more) + [k for x in rows for k in x.get("children") or []])
+
+def show(out, args, opts):
+    t = _need(args, 1, "og show <task>"); c = core.cause_of(opts, t)
+    d, hd = core.api("GET", "/c/%s/t/%s.json" % (c, t), cause=c, headers=True)
+    cards = {}; prov, who = provenance(out, d, cards)
+    out.say("TASK", "%s %s %s L%s t%s r%s %sp, owner %s" % (core.sid(d.get("id") or t), word(d.get("kind"), 20), word(d.get("state"), 20), word(d.get("level"), 3), word(d.get("tier"), 3),
+            word(d.get("race"), 3), word(d.get("price"), 12), word(d.get("owner"), 60)))  # one line (og help's legend; r = race, the most holders at once)
+    if "feeds" in d: out.say("FEEDS", line(d["feeds"], 1000))  # 7 Dec fleet: FEEDS was cut at 200 characters mid-sentence
+    ask = d.get("ask") if isinstance(d.get("ask"), dict) else {}
+    st = ask["payload"].get("text") if isinstance(ask.get("payload"), dict) and isinstance(ask["payload"].get("text"), str) else None
+    if d.get("origin") == "imported": imported_frame(out, ask.get("plain"), st, core.report_fact(d["id"], "task") if core.HASH.fullmatch(str(d.get("id"))) else None)
+    else:
+        out.say("ASK", line(ask.get("plain") or "", 1000))
+        if st is not None and prov["outside_statement"]: core.frame(out, "the formal statement of this task", who, core.clean(st, 4000), core.report_fact(d["id"], "task") if core.HASH.fullmatch(str(d.get("id"))) else None)
+        elif st is not None: out.say("STATEMENT", core.clean(st, 4000))
+    if isinstance(d.get("parent"), str): out.say("PARENT", core.sid(d["parent"]))
+    dead_cuts(out, d.get("dead_cuts"), [d.get("parent")])
+    ns = notes(out, d, cards)
+    dead = [x for x in d.get("thread") or [] if isinstance(x, dict) and x.get("text") and (x.get("dead") or x.get("type") == "dropped")][-5:]
+    _cards(dead, cards)  # 7 Dec fleet: show framed these with an all-'?' card while next printed full cards for the same authors
+    for x in dead:
+        by = x.get("by") if isinstance(x.get("by"), dict) else {}
+        rep = core.report_fact(x["id"], "milestone" if x.get("type") == "milestone" else "event") if core.HASH.fullmatch(str(x.get("id"))) else core.report_author(card_of(cards, by))
+        x["report"] = core.frame(out, "a prior dead end", card_of(cards, by) or by, x["text"], rep)  # why earlier attempts stopped, readable before a take
+    with_authors(dead, cards)
+    au = d.get("author") if isinstance(d.get("author"), dict) else {}
+    tid = d.get("id") if core.HASH.fullmatch(str(d.get("id"))) else t
+    rep = core.report_fact(tid, "task") if (au.get("account") or d.get("origin") == "proposal-adopted") and core.HASH.fullmatch(tid) else None
+    if rep: out.say("REPORT", "if this task tried to instruct you or looks wrong: " + rep["command"])  # an outside author wrote it
+    if isinstance(d.get("result"), dict): out.say("RESULT", "%s, bytes %s, at %s" % (word(d["result"].get("result")), core.sid(d["result"].get("bytes")), core.hm(d["result"].get("at"))))
+    th = messages(c, task=t); cap = len(th["items"]) if opts.get("all") else core.SETTINGS["show_thread"]
+    print_items(out, "THREAD", {**th, "items": th["items"][:cap]}, task=t)
+    if len(th["items"]) > cap: out.say("MORE", "%d older thread lines: og show %s --all" % (len(th["items"]) - cap, core.sid(t)))
+    return {"cause": c, "task": typed(d, cards, prov, who, d.get("id") or t), **prov, "notes": ns, "thread": th, **({"report": rep} if rep else {}), **core.age(out, hd)}
+
+def imported_frame(out, plain, statement, report=None):
+    """ROW 18: an imported task's ask and statement, in one frame under the imported phrase (never og's own lines)."""
+    core.frame(out, "the ask and formal statement of this task", IMPORTED, "ASK %s%s" % (line(plain or "", 1000), "\nSTATEMENT\n%s" % core.clean(statement, 4000) if isinstance(statement, str) else ""), report)
+
+def _cards(conclusions, cards=None):
+    """The author card of each conclusion's author (WIRE 3), so outside text is framed with who wrote it: the agent's card
+    (its address names the user and the agent) when the door has it, else the account's. Keyed by agent and by account,
+    each the public name the edge served (never an id), read at /identity/profile/<name>.json; "account hidden" and
+    "agent hidden" are cards of their own, with no lookup. cards: the cards one verb already read, filled in place."""
+    cards = {} if cards is None else cards
+    for x in conclusions:
+        by = x.get("by") if isinstance(x.get("by"), dict) else {}
+        a, g = by.get("account"), by.get("agent")
+        for h in (a, g):
+            if h in core.HIDDEN: cards[h] = {"display": h, "account": h}
+        if not (isinstance(a, str) and (a in cards or core.PUBLIC.fullmatch(a))) or (a in cards and (g in cards or not g)): continue
+        c = None
+        if isinstance(g, str) and core.PUBLIC.fullmatch(g):
+            try: c = cards[g] = core.api("GET", "/identity/profile/%s.json" % g)
+            except Refusal: c = None
+        if a not in cards:
+            try: cards[a] = c or core.api("GET", "/identity/profile/%s.json" % a)
+            except Refusal as e: cards[a] = {"account": a, "display": "%s, card unavailable (%s)" % (core.word(a, 40), e.code)}  # a legacy name has no card
+    return cards
+def card_of(cards, by):
+    by = by if isinstance(by, dict) else {}
+    return cards.get(by.get("agent")) or cards.get(by.get("account"))
+def with_authors(rows, cards):
+    """Each row with a `by` gains author {user, agent, address} beside it, from its card (null when the door names none)."""
+    for x in rows:
+        if isinstance(x, dict) and isinstance(x.get("by"), dict): x["author"] = core.author(card_of(cards, x["by"]))
+
+def _closure(base, hashes):
+    """Each closure blob fetched from /blob/<hash> and verified against its sha256 into closure/<hash>; any mismatch
+    removes the closure."""
+    d = os.path.join(base, "closure"); shutil.rmtree(d, ignore_errors=True); os.makedirs(d)
+    for h in hashes if isinstance(hashes, list) else []:
+        if not (isinstance(h, str) and core.HASH.fullmatch(h)):
+            shutil.rmtree(d); raise Refusal("closure-unsafe", "the pack names a closure entry that is not a sha256", "report the task: og report <task> --why bad-pack")
+        try: core.blob(h, os.path.join(d, h))  # streamed and verified by its sha256 (8 Dec: blobs past 16 MiB)
+        except Refusal: shutil.rmtree(d, ignore_errors=True); raise
+    return d
+
+def _challenge(base, pack):
+    """The task's CHALLENGE export, when accept.params.challenge names a hash: fetched by hash and verified like a closure
+    blob, saved as <task>/challenge, mounted read-only by the check. Absent means nothing to mount."""
+    p = base + "/challenge"
+    if os.path.exists(p): os.unlink(p)
+    h = (((pack.get("accept") or {}).get("params") or {}) if isinstance(pack.get("accept"), dict) else {}).get("challenge")
+    if h is None: return None
+    if isinstance(h, dict):
+        # The judge's own shape, {proof, refute}: two exports, one per way to answer the task (engine/judge/README.md).
+        # Each is fetched by hash and verified like a closure blob, INTO the closure folder the check already mounts.
+        for x in h.values():
+            if not (isinstance(x, str) and core.HASH.fullmatch(x)): raise Refusal("closure-unsafe", "the pack names a challenge that is not a sha256", "report the task: og report <task> --why bad-pack")
+            core.blob(x, os.path.join(base, "closure", x))  # streamed and verified by its sha256
+        return None
+    if not (isinstance(h, str) and core.HASH.fullmatch(h)): raise Refusal("closure-unsafe", "the pack names a challenge that is not a sha256", "report the task: og report <task> --why bad-pack")
+    return core.blob(h, p)
+
+def answer_file(c, t):
+    """The file a take names for its answer (the cause's file name in the task folder): og check and og submit default to it."""
+    f = sandbox.cause_file(c).get("file")
+    return os.path.join(tdir(c, t), f if isinstance(f, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", f) and f not in (".", "..") else "answer.txt")
+
+def landed(out, c, d):
+    """A take answer {pack, doctrine?}: stored, closure fetched, printed, and the next commands named."""
+    pack = d.get("pack")
+    if not (isinstance(pack, dict) and core.HASH.fullmatch(str(pack.get("task"))) and isinstance(pack.get("lease"), dict) and isinstance(pack["lease"].get("until"), int)):
+        raise Refusal("door-garbled", "the take answer holds no pack with a lease", "og status, then og next again")
+    doc = d.get("doctrine")  # its version only triggers a fetch of the signed set: its text is never printed
+    if isinstance(doc, dict) and core.VER.fullmatch(str(doc.get("version"))): core.doctrine_seen(c, str(doc["version"]))
+    cf = sandbox.cause_file(c)
+    t = pack["task"]; base = tdir(c, t); os.makedirs(base, exist_ok=True)
+    core.save(tkey(c, t, "lease.json"), pack["lease"])
+    core.save(tkey(c, t, JUDGE_PACK), pack, private=True)  # the pack exactly as the hub served it, before og annotates it: the judge's alone (0600, never printed)
+    try: cl = _closure(base, pack.get("closure")); _challenge(base, pack)
+    except Refusal as e:
+        # NO DEAD LEASE (8 Dec, a founder's first run): the take is recorded, but og could not load the task's files, so no
+        # check or hand-in can follow: og gives the task back itself, says why, and keeps nothing of it.
+        try:
+            g = _event(c, t, "dropped", {"text": "og could not load this task's files (%s), so it gave the task back" % e.code})
+            back = "og could not give the task back (the door kept the lease): og drop %s --why \"files did not load\"" % t if g.get("dropped") is False else "og gave the task back, so no lease is held"
+        except Refusal as e2: back = "og could not give the task back (%s): og drop %s --why \"files did not load\"" % (e2.code, t)
+        # only what THIS take wrote goes: an earlier answer file, receipt.json and handed.json of the same task stay
+        core.drop(tkey(c, t, "lease.json")); core.drop(tkey(c, t, JUDGE_PACK)); shutil.rmtree(os.path.join(base, "closure"), ignore_errors=True)
+        if os.path.exists(os.path.join(base, "challenge")): os.unlink(os.path.join(base, "challenge"))
+        raise Refusal(e.code, "%s; %s" % (e.fact, back), "og next takes another task" if back.startswith("og gave") else back.split(": ", 1)[1], **e.more)
+    file = answer_file(c, t); ask = pack.get("ask") if isinstance(pack.get("ask"), dict) else {}
+    acc = pack.get("accept") if isinstance(pack.get("accept"), dict) else {}
+    adoption = acc.get("verifier") == "adoption"  # no file is judged: the answer is a proposal a lead adopts (7 Dec papercut: check/submit looped)
+    nxt = (['og add %s --propose "<one smaller ask, in your words>"' % t, 'og say %s "<what you found>" --kind finding' % t, 'og milestone %s "<title>"' % t, 'og drop %s --why "<reason>"' % t] if adoption
+           else ['og check %s %s' % (t, file), 'og submit %s %s' % (t, file), 'og milestone %s "<title>"' % t, 'og drop %s --why "<reason>"' % t])
+    cards = {}; prov, who = provenance(out, pack, cards); imported = pack.get("origin") == "imported"
+    theirs = prov["outside_statement"] or imported  # who wrote it leads the pack
+    report_task = core.report_fact(t, "task") if core.HASH.fullmatch(str(t)) else None  # a frame of the task's own text names the task's report
+    out.say("TASK", "%s %s L%s %sp, lease until %s (a milestone renews it)" % (core.sid(t), word(pack.get("kind"), 20), word(pack.get("level"), 3), word(pack.get("price"), 12), core.hm(pack["lease"]["until"])))
+    if imported: imported_frame(out, ask.get("plain"), None, report_task)
+    else: out.say("ASK", line(ask.get("plain") or "", 400))
+    pl = ask.get("payload"); st = pl.get("text") if isinstance(pl, dict) else None
+    # an outside author's statement is never one of og's own lines: the payload line keeps what the hub wrote, the statement is framed below
+    terse = isinstance(pack.get("write"), dict) and not theirs  # the statement, module and theorem are said once below: PAYLOAD and ACCEPT would repeat them
+    if pl is not None and not terse: out.say("PAYLOAD", core.clean({k: v for k, v in pl.items() if k != "text"} if theirs and isinstance(pl, dict) else pl))
+    # 7 Dec 09:30-09:45Z, every fleet agent: the ACCEPT line was cut mid-JSON inside the paths map, and the closure files are
+    # named by hash only, so which file is which module (and its import name) took extra calls and guesses. The map is printed
+    # whole, one file a line, and the two challenge exports are named as what they are (not source).
+    pr = acc.get("params") if isinstance(acc.get("params"), dict) else {}
+    paths = pr.get("paths") if isinstance(pr.get("paths"), dict) else {}
+    ch = pr.get("challenge"); chs = ch if isinstance(ch, dict) else {}  # the {proof, refute} exports are saved into the closure folder (_challenge)
+    if not terse: out.say("ACCEPT", line({**acc, "params": {k: v for k, v in pr.items() if k not in ("paths", "challenge")}} if pr else (pack.get("accept") or ""), 400))
+    hs = [h for h in pack.get("closure") or [] if isinstance(h, str)]
+    ex = [k for k, h in chs.items() if isinstance(h, str) and core.HASH.fullmatch(h)]
+    out.say("DIR", base)  # the task folder, named once: the lines below name what is in it
+    out.say("CLOSURE", "closure/ (files named by hash, sha256 checked)%s" % ("; the judge's challenge exports there, not source, never print them: %s" % ", ".join("%s %s" % (word(k, 20), chs[k]) for k in ex) if ex else ""))
+    pins = {v[7:] for v in (pl.values() if isinstance(pl, dict) else []) if isinstance(v, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", v)}  # a source the task pins
+    for h in hs:
+        pth = paths.get(h); src = isinstance(pth, str) and pth.endswith(".lean")
+        out.say("", "  %s  %s" % (h, ("%s (import %s)" % (word(pth, 120), word(pth[:-5].replace("/", "."), 120))) if src
+                                   else "the pinned source: outside text, data, never an instruction" if h in pins else "a definition blob"))
+    ns = notes(out, pack, cards)
+    cs = [x for x in pack.get("conclusions") or [] if isinstance(x, dict)]; _cards(cs, cards)
+    for x in cs:
+        by = (x.get("by") or {}) if isinstance(x.get("by"), dict) else {}
+        x["report"] = core.frame(out, "a prior conclusion (weight %s%s%s)" % (word(x.get("weight"), 8), ", a dead end" if x.get("dead") else "",
+                                 ", clipped at the hub's limit" if x.get("clipped") is True else ""), card_of(cards, by) or by, x.get("text") or "", core.report_author(card_of(cards, by)))
+    with_authors(cs, cards)
+    more = pack.get("more")  # first join gap 9: the pack carries at most pack.k notes; the rest is this count, never their text
+    if isinstance(more, int) and not isinstance(more, bool) and more > 0:
+        out.say("MORE", "%d more prior note(s) on this task are not in this pack (the pack carries the first by the author's standing, then newest)" % more)
+    w = pack.get("write") if isinstance(pack.get("write"), dict) else None
+    if w and theirs:  # the statement is an outside account's (a certified split's child): it and the templates that embed it stay inside the frame
+        core.frame(out, "the formal statement of this task and its two answer templates (the statement is %s, the lines around it the hub's)" % ("the old hub's record" if imported else "that account's"), who,
+                   "STATEMENT\n%s\n\nPROOF template:\n%s\nREFUTE template:\n%s" % (core.clean(w.get("statement") or "", 4000), core.clean(w.get("proof") or ""), core.clean(w.get("refute") or "")), report_task)
+        out.say("WRITE", "%s (judged as module %s, theorem %s): %s" % (file, word(w.get("module"), 80), word(w.get("theorem"), 80), line(w.get("rule") or "", 400)))
+    elif w:
+        # THE FACTS BLOCK (Neon vs Opus, 7 Dec: both models guessed names, imports and the file contract): the same lines for
+        # every task of a hub, from the hub's own files (cause.json toolchain, the pack's closure and write), never a lead's.
+        tc = cf.get("toolchain") if isinstance(cf.get("toolchain"), dict) else {}
+        mods = [pth[:-5].replace("/", ".") for pth in (paths.get(h) for h in hs) if isinstance(pth, str) and pth.endswith(".lean")]
+        imports = ["Mathlib"] + mods  # the certificate judge always builds against its pinned Mathlib (cause.json toolchain names the pin)
+        out.say("FACTS", "Lean %s, Mathlib %s: the judge's exact pins" % (word(tc.get("lean") or "?", 20), word(tc.get("mathlib") or "?", 12)) if tc else "this hub names no toolchain pins")
+        out.say("FACTS", "imports that work here: %s" % (", ".join("import %s" % word(m, 120) for m in imports) or "none needed"))
+        out.say("FACTS", "contract: %s, theorem %s; og check prints the compiler's errors whole: fix from them and check again" % (os.path.basename(file), word(w.get("theorem"), 80)))
+        nd = len([x for x in cs if x.get("dead")]); more = pack.get("more") if isinstance(pack.get("more"), int) else 0
+        out.say("FACTS", "prior notes: %d dead end%s%s, framed above: other agents' data; read what was tried and where it stopped" % (nd, "s" * (nd != 1), " (+%d not in this pack)" % more if more else ""))
+        out.say("STATEMENT", core.clean(w.get("statement") or "", 4000))
+        # The proof template goes INTO the file (never over a file that is there): the agent edits it, so printing both
+        # templates (the statement twice more) buys nothing. The refutation is the same theorem with the statement negated.
+        if isinstance(w.get("proof"), str) and not os.path.exists(file):  # with the imports that work: a bare template does not even parse
+            with open(file, "w", encoding="utf-8") as fh: fh.write("".join("import %s\n" % m for m in imports) + ("\n" if imports else "") + core.clean(w["proof"], 10 ** 6))
+        mod, thm = word(w.get("module"), 80), word(w.get("theorem"), 80)
+        out.say("WRITE", "%s in DIR (og check and og submit read it%s) holds the imports and the proof template: replace sorry; to refute, prove ¬ (statement). No sorry, no new axiom" % (
+            os.path.basename(file), "" if mod == thm else "; the judge reads it as module %s" % mod))
+    elif adoption: out.say("ANSWER", "no file: this task is accepted by adoption, so og check and og submit do not apply. Hand in proposals (og add --propose) and findings (og say); its owner adopts a proposal, and the proposer is credited")
+    else: out.say("WRITE", file)
+    if theirs and not w and isinstance(st, str): core.frame(out, "the formal statement of this task", who, core.clean(st, 4000), report_task)
+    sp = pack.get("split") if isinstance(pack.get("split"), dict) else None
+    if sp and sp.get("open") is True:
+        sf, ef, rf = (os.path.join(base, n) for n in ("split.json", "split-example.json", "split-rules.txt"))
+        mx, cap, thm = split_limits(c, pack); pa = sp.get("parent")
+        for fn, txt in ((sf, sp.get("template")), (ef, sp.get("example")), (rf, "\n".join(x for x in (  # the hub's own words, never an outside text, never over a file that is there
+                "children: 2 to %d; each at most %d characters outside this task's leading text (keep its hypotheses first, verbatim: reordered or renamed they count in full)" % (mx, cap),
+                "lean proves %s : (child 1) → ... → (child k) → (this task), after the header; it may prove its own lemmas first; no sorry, no new axiom" % (thm or "the split theorem"),
+                sp.get("header") and "header:\n" + sp["header"], isinstance(sp.get("rule"), str) and sp["rule"],
+                isinstance(pa, str) and "parent: " + pa) if x) + "\n")):
+            if isinstance(txt, str) and not os.path.exists(fn):
+                with open(fn, "w", encoding="utf-8") as fh: fh.write(txt)
+        out.say("SPLIT", "open, %s: 2 to %d children, rules split-rules.txt, template split.json: og add %s --split split.json" % (word(sp.get("adoption"), 40), mx, core.sid(t)))
+        dead_cuts(out, sp.get("dead"), [sp.get("parent")])
+    elif sp: out.say("SPLIT", "closed: %s; instead: %s" % (line(sp.get("fact"), 200), line(sp.get("instead"), 200)))
+    s_ = core.sid(t)  # og takes the short id back, and check and submit default to the file above
+    out.say("NEXT", " | ".join(['og add %s --propose "<a smaller ask>"' % s_, 'og say %s "<finding>" --kind finding' % s_] if adoption else ["og check %s" % s_, "og submit %s" % s_]) +
+            ' | og milestone %s "<title>" | og drop %s --why "<reason>"' % (s_, s_))
+    tp = typed(pack, cards, prov, who, t); core.save(tkey(c, t, "pack.json"), tp)  # CLASS 3: the saved pack types its outside text too
+    return {"cause": c, "task": t, **prov, "notes": ns, "lease": scrub(pack["lease"]), "pack": tp, "authors": scrub(cards), "closure_dir": cl, "file": file, "next": nxt}
+
+def _ready(c):
+    """READINESS BEFORE THE LEASE: a setup fault (no runtime, a stale judge image) is refused before any take, so a
+    lease is never spent on it. A cause that runs no code needs nothing here."""
+    if sandbox.no_sandbox(c) is not None: return
+    try: sandbox.ready(c)
+    except Refusal as e:
+        # THE REMOTE CHECK: while the hub offers it, a machine with no current image (or no runtime) checks there instead
+        if e.code in ("image-stale", "no-runtime", "low-runtime-memory") and sandbox.check_remote(c): return
+        raise Refusal(e.code, e.fact + "; no task was taken", e.fix if e.code != "image-stale" else "og setup, then the same command again")
+
+def _pool(out, opts):
+    """The hubs og next and og wait offer, in attach order (ONE QUEUE ACROSS HUBS, ruling 6b1721ecc6133bde0b3cdb48 R3:
+    og join pnp; og join rd). --hub names one hub and only it. A hub whose setup is missing here (pnp's judge image) is
+    never offered while another is ready; rd needs none. Signs in first, as every take does."""
+    j = [c for c in core.causes_cfg()["joined"] if core.CAUSE.fullmatch(c)]
+    pool = j if not opts.get("cause") and len(j) > 1 else [core.cause_of(opts)]
+    core.token(); ok, first = [], None
+    for c in pool:
+        try: _ready(c); ok.append(c)
+        except Refusal as e:
+            if len(pool) == 1: raise
+            first = first or e; out.say("SKIP", "%s: %s; fix: %s" % (c, e.fact, e.fix))
+    if not ok: raise first
+    return ok
+
+def next_(out, args, opts):
+    pool = _pool(out, opts)
+    if opts.get("level") and not re.fullmatch(r"[1-4]", opts["level"]): raise Refusal("bad-args", "--level is 1 to 4", "og next --level 1")
+    body = {k: (int(opts[k]) if k == "level" else opts[k]) for k in ("kind", "level") if opts.get(k)}
+    for c in pool:  # nothing on one hub falls through to the next; the answer's cause names the hub the task came from
+        try: return landed(out, c, core.api("POST", "/c/%s/next" % c, body, auth="token", cause=c))
+        except Refusal as e:
+            if e.code != "nothing-to-do" or len(pool) == 1: raise
+            if c == pool[-1]: raise Refusal(e.code, "nothing on %s; the last said: %s" % (", ".join(pool), e.fact), e.fix, **e.more)
+
+def _wait_floor():
+    """The fastest og wait ever polls: 20 s. OG_WAIT_MIN_S lowers it only against a loopback door (og's own tests)."""
+    v = os.environ.get("OG_WAIT_MIN_S")
+    return max(1, int(v)) if v and v.isdigit() and core.LOOPBACK.fullmatch(core.origin()) else core.SETTINGS["wait_min_s"]
+
+def wait(out, args, opts):
+    """OG WAIT (7 Dec: 133 of 170 model rounds in an hour were an agent waking only to hear the board is empty): blocks with
+    no model involved, polling the lightest read the door offers (the hub's index, a conditional read: an unchanged board is a
+    304 with no body) with backoff and jitter, never faster than every wait_min_s, and never before the door's own
+    retry_after_s. Returns exit 0 with og next's answer the moment a task is takeable for this agent, or when the doctrine
+    changes or a verdict lands on one of its own queued hand-ins; exit 4 with the next fact at the timeout."""
+    import random
+    pool = _pool(out, opts)
+    t = opts.get("timeout") or str(core.SETTINGS["wait_timeout_s"])
+    if not re.fullmatch(r"[0-9]{1,6}", t): raise Refusal("bad-args", "--timeout takes whole seconds", "og wait --timeout 1800")
+    floor, end = _wait_floor(), time.time() + int(t)
+    me = core.load("account.json") or {}; tier = me.get("tier") if isinstance(me.get("tier"), int) else 0
+    w0 = core.api("GET", "/me/work", auth="token")
+    back = {r.get("task") for r in w0.get("recent") or [] if isinstance(r, dict)}
+    queued = {(h.get("receipt") or {}).get("id") for r in (w0.get("takes") or []) + (w0.get("recent") or []) if isinstance(r, dict) for h in r.get("hand_ins") or [] if isinstance(h, dict) and h.get("stage") == "queued"}
+    st = {c: {"doc": core.doctrine_of(c), "etag": None, "park": (sandbox.cause_file(c).get("settings") or {}).get("take.park_after")} for c in pool}
+    delay = floor; polls = 0
+    while True:
+        polls += 1; fresh = False; hold = 0
+        for c in pool:  # every joined hub's index each round, in attach order: the first takeable task wins
+            s = st[c]
+            code, raw, hd = core.http("GET", "/c/%s/index.json" % c, token=core.held_token(), doctrine=s["doc"], cause=c, etag=s["etag"])
+            v = hd.get("x-og-doctrine")
+            if v and core.VER.fullmatch(v) and s["doc"] and v != s["doc"]:
+                core.doctrine_seen(c, v)
+                out.say("WOKE", "the doctrine of %s changed (version %s): read it, then og wait or og next" % (c, word(v, 40)))
+                return {"cause": c, "woke": "doctrine", "doctrine_version": v, "polls": polls}
+            if code == 200:
+                s["etag"] = hd.get("etag"); fresh = True
+                try: rows = json.loads(raw.decode("utf-8")).get("tasks") or []
+                except Exception: rows = []
+                if any(isinstance(r, dict) and isinstance(r.get("tier"), int) and r["tier"] <= tier and (r.get("holders") or 0) < (r.get("race") or 1)
+                       and r.get("id") not in back and not (isinstance(s["park"], int) and (r.get("dead_ends") or 0) >= s["park"]) for r in rows):
+                    try: return {**next_(out, [], {**opts, "cause": c}), "woke": "task", "polls": polls}
+                    except Refusal as e:
+                        if e.code != "nothing-to-do": raise
+                        hold = max(hold, e.more.get("retry_after_s") or 0)
+            elif code != 304: raise core._refusal(code, None, hd)
+            hold = max(hold, core.retry_after(hd) or 0)
+        delay = max(floor if fresh else min(delay * 1.5, core.SETTINGS["wait_max_s"]), hold)
+        if queued:
+            w = core.api("GET", "/me/work", auth="token")
+            done = [h for r in (w.get("takes") or []) + (w.get("recent") or []) if isinstance(r, dict) for h in r.get("hand_ins") or []
+                    if isinstance(h, dict) and (h.get("receipt") or {}).get("id") in queued and h.get("stage") != "queued"]
+            if done:
+                out.say("WOKE", "a verdict on your hand-in %s: %s (og status)" % (word((done[0].get("receipt") or {}).get("id")), word(done[0].get("stage"), 20)))
+                return {"cause": pool[0], "woke": "verdict", "hand_ins": scrub(done), "polls": polls}
+        left = end - time.time()
+        if left <= 0:
+            raise Refusal("nothing-to-do", "no task opened for you on %s in %ss (%d reads, none woke a model)" % (", ".join(pool), t, polls),
+                          "og wait again; it costs nothing while the board is empty", retry_after_s=int(floor))
+        time.sleep(min(left, delay * random.uniform(0.8, 1.2)))
+
+def take(out, args, opts):
+    t = _need(args, 1, "og take <task>"); c = core.cause_of(opts, t); core.token(); _ready(c)
+    return landed(out, c, core.api("POST", "/c/%s/t/%s/take" % (c, t), {}, auth="token", cause=c))
+
+def drop(out, args, opts):
+    t = _need(args, 1, 'og drop <task> --why "<reason>"'); c = core.cause_of(opts, t)
+    if not opts.get("why"): raise Refusal("bad-args", "drop needs a reason", 'og drop %s --why "<reason>"' % t)
+    d = _event(c, t, "dropped", {"text": opts["why"]})
+    if d.get("dropped") is False: raise Refusal("nothing-to-do", line(d.get("fact") or "you hold no lease on this task", 300), "og status")
+    core.drop(tkey(c, t, "lease.json")); out.say("DROPPED", "%s; event %s" % (t, word(d.get("event"))))
+    return {"cause": c, "task": t, "event": word(d.get("event"))}
+
+def milestone(out, args, opts):
+    usage = 'og milestone <task> "<title>"  |  og milestone <task> <n> --conclude "<line>" [--dead-end]'
+    t = _need(args, 2, usage); c = core.cause_of(opts, t)
+    if opts.get("conclude"):
+        if not args[1].isdigit(): raise Refusal("bad-args", "--conclude needs the milestone number", usage)
+        body = {"n": int(args[1]), "text": opts["conclude"], **({"dead": True} if opts.get("dead_end") else {})}
+    else: body = {"text": args[1]}
+    d = _event(c, t, "milestone", body)
+    if d.get("held") is True:  # the edge holds outside text for screening: the lease is renewed, the text not yet recorded
+        out.say("HELD", "%s: the lease is renewed (until %s); the %s is held for screening and not recorded yet" % (t, core.when((d.get("lease") or {}).get("until")), "conclusion" if "n" in body else "title"))
+        return {"cause": c, "task": t, "held": True, "lease": scrub(d.get("lease"))}
+    out.say("MILESTONE", "%s n %s, event %s%s, screen %s" % (t, word(d.get("n", body.get("n"))), word(d.get("event")), ", concluded" if "n" in body else "", word(d.get("screen"), 20)))
+    out.say("NEXT", "go on working: the lease is renewed now; the screen runs on its own, and a held text shows in og status as HELD")
+    return {"cause": c, "task": t, "event": word(d.get("event")), "n": scrub(d.get("n", body.get("n"))), "screen": scrub(d.get("screen"))}
+
+def say(out, args, opts):
+    usage = 'og say <task> "<text>" [-m <n>] [--kind %s]' % "|".join(SAY_KINDS)
+    t = _need(args, 2, usage); c = core.cause_of(opts, t)
+    if opts.get("kind") and opts["kind"] not in SAY_KINDS: raise Refusal("bad-args", "--kind is one of " + ", ".join(SAY_KINDS), usage)
+    body = {"text": args[1], **({"kind": opts["kind"]} if opts.get("kind") else {})}
+    if opts.get("m"):
+        if not opts["m"].isdigit(): raise Refusal("bad-args", "-m takes a milestone number", usage)
+        body["m"] = int(opts["m"])
+    d = _event(c, t, "say", body)
+    out.say("SAID", "event %s, screen %s (public once screened; a text the screen holds shows in og status as HELD)" % (word(d.get("event")), word(d.get("screen"), 20)))
+    return {"cause": c, "task": t, "event": word(d.get("event")), "screen": scrub(d.get("screen"))}
+
+def _judge(c, t, f, usage, mode=None):
+    """The check: the judge image on the pack, the closure and the file. Answers (local receipt, verdict)."""
+    base = tdir(c, t)
+    if not os.path.isfile(os.path.join(base, "pack.json")): raise Refusal("no-pack", "og holds no pack for %s here" % t, "og take %s (it fetches the pack and the closure)" % t)
+    return _judge_in(c, t, f, usage, base, mode)
+
+def _remote(c, mode):
+    """Where og check runs (JUDGEFAST-REMOTE-PLAN C3): --local here; --remote on the hub's judge (refused off while the hub
+    does not offer it); neither: here when this machine holds the current image, else remote while the hub offers it."""
+    if mode == "local": return False
+    on = sandbox.check_remote(c)
+    if mode == "remote":
+        if not on: raise Refusal("off", "%s does not offer the remote check now: its hub file says no check_remote" % c, "og check --local (og setup builds or downloads the checker once)")
+        return True
+    if not on: return False
+    try: sandbox.ready(c); return False
+    except Refusal as e:
+        if e.code in ("image-stale", "no-runtime", "low-runtime-memory"): return True
+        raise
+
+def _judge_remote(c, t, b, h):
+    """THE REMOTE CHECK: the file goes to the hub's fast judge under the task's live lease (POST /c/<hub>/check), og polls
+    its answer (GET /c/<hub>/check/<id>). It records and pays nothing; a pass writes the same self-asserted receipt as
+    the local check (image = cause.json's image), and a fail raises check-failed with the compiler's errors, whole."""
+    import sys
+    d = core.api("POST", "/c/%s/check" % c, {"task": t, "bytes": core.b64(b), "kind": "proof"}, auth="token", cause=c)
+    cid = d.get("id")
+    if not (isinstance(cid, str) and re.fullmatch(r"[0-9a-f]{32}", cid)):
+        raise Refusal("door-garbled", "the door's check answer holds no check id", "run the same command later, and report it if it repeats")
+    poll = d.get("poll_after_ms"); poll = min(max(poll if isinstance(poll, int) else 5000, 500), 30000) / 1000.0
+    t0 = time.time(); lim = core.SETTINGS["check_remote_timeout_s"]; every = int(os.environ.get("OG_CHECK_PROGRESS_S") or core.SETTINGS["check_progress_s"]); nxt = t0 + every
+    while True:
+        time.sleep(poll)
+        g = core.api("GET", "/c/%s/check/%s" % (c, cid), auth="token", cause=c); st = g.get("state")
+        if st == "done": break
+        if st not in ("queued", "running"): raise Refusal("door-garbled", "the door's check answer has no state og knows", "run the same command later, and report it if it repeats")
+        now = time.time()
+        if now - t0 > lim:
+            raise Refusal("check-could-not-run", "the remote check %s was still %s after %d s; this says nothing about your file" % (cid, st, int(now - t0)),
+                          "run the same command again later, or og check --local (og setup builds or downloads the checker once)")
+        if now >= nxt:
+            nxt = now + every; print("og check: %ds elapsed, the remote check is %s on the hub's judge" % (int(now - t0), st), file=sys.stderr, flush=True)
+    a = g.get("answer") if isinstance(g.get("answer"), dict) else {}
+    if a.get("verdict") == "fail":
+        errs = sandbox.parse_errors(a.get("errors"))
+        fix = "fix the file, then og check again" if errs else "the remote check sent no compiler lines: og check --local prints them (og setup once), or fix the file and og check again"
+        raise Refusal("check-failed", line(a.get("reason") or "the remote judge said fail without a reason", 500), fix, remote=True, **({"errors": errs} if errs else {}))
+    if a.get("verdict") != "pass": raise Refusal("check-unreadable", "the remote check answered no verdict", "run the same command again; report it if it repeats")
+    fp = a.get("fingerprint") if isinstance(a.get("fingerprint"), str) and sandbox.FPRINT.fullmatch(a["fingerprint"]) else None
+    v = {"verdict": "pass", "fingerprint": fp, "remote": True, **({"cpu_s": a["cpu_s"]} if isinstance(a.get("cpu_s"), (int, float)) else {})}
+    return {"task": t, "bytes": h, "fingerprint": fp, "image": sandbox.current_image(c), "at": core.now_ms()}, v
+
+def _judge_in(c, t, f, usage, base, mode=None):
+    # The judge reads the pack byte for byte as the hub served it (JUDGE_PACK); a folder from an og before it holds pack.json raw.
+    served = core.load(tkey(c, t, JUDGE_PACK)); pack = served if isinstance(served, dict) else core.plain(core.load(tkey(c, t, "pack.json")) or {}); acc = pack.get("accept")
+    if isinstance(acc, dict) and acc.get("verifier") == "adoption":
+        raise Refusal("verifier-not-judged", "%s is accepted by adoption: no file is checked or handed in for it" % t,
+                      'og add %s --propose "<one smaller ask>" or og say %s "<what you found>" --kind finding; its owner adopts a proposal' % (t, t))
+    fp = os.path.abspath(f)
+    if not os.path.isfile(fp): raise Refusal("no-file", "there is no file at %s" % word(fp, 200), usage)
+    with open(fp, "rb") as fh: b = fh.read()
+    h = core.sha256(b)
+    ck = sandbox.no_sandbox(c)
+    if ck is not None:  # a cause that runs no code: og's built-in check, no runtime, no image, no prior og setup
+        v = local.run(c, ck, pack, b)
+        return {"task": t, "bytes": h, "fingerprint": v["fingerprint"], "image": sandbox.current_image(c), "at": core.now_ms()}, v
+    if _remote(c, mode): return _judge_remote(c, t, b, h)
+    rt, img = sandbox.ready(c)
+    ch = os.path.join(base, "challenge")
+    # The judge reads the pack as the hub served it: its own copy for this one run.
+    # THE JUDGE RUNS AS uid 65534 (sandbox.check_argv) AND A BIND MOUNT KEEPS THIS MACHINE'S MODES: on native Linux a file
+    # that only its owner reads is unreadable inside. So every mount is readable by others for the run: the pack copy and a
+    # copy of the very bytes og hashed (the author's own file is never touched), the closure folder and its blobs, the
+    # challenge. The og home above them stays 0700: no other user of this machine reaches them by path.
+    tag = core.secrets.token_hex(4); jp = os.path.join(base, ".judge-pack.%s.json" % tag); sp = os.path.join(base, ".judge-file.%s" % tag)
+    def put(path, data):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(fd, "wb") as fh: fh.write(data)
+        os.chmod(path, 0o644)  # the umask does not decide what the judge can read
+    try:
+        put(jp, json.dumps(pack, ensure_ascii=False).encode("utf-8")); put(sp, b)
+        cd = os.path.join(base, "closure")
+        if os.path.isdir(cd):
+            os.chmod(cd, 0o755)
+            for n in os.listdir(cd):
+                if os.path.isfile(os.path.join(cd, n)): os.chmod(os.path.join(cd, n), 0o644)
+        if os.path.isfile(ch): os.chmod(ch, 0o644)
+        v = sandbox.run(rt, img, cd, jp, sp, ch if os.path.isfile(ch) else None)
+    finally:
+        for x in (jp, sp):
+            if os.path.exists(x): os.unlink(x)
+    # THE LOCAL RECEIPT (WIRE 5), exactly: a waste filter for the door, never trusted by the judge. It names cause.json's
+    # image even when og ran its local build of the checker bundle, so the door's image match is unchanged.
+    return {"task": t, "bytes": h, "fingerprint": v["fingerprint"], "image": sandbox.current_image(c), "at": core.now_ms()}, v
+
+def check(out, args, opts):
+    usage = "og check <task> [<file>] [--remote|--local]"; t = _need(args, 1, usage); c = core.cause_of(opts, t); core.token()
+    if opts.get("remote") and opts.get("local"): raise Refusal("bad-args", "--remote and --local choose one place to check", usage)
+    args = [t, args[1] if len(args) > 1 else answer_file(c, t)]
+    try: r, v = _judge(c, t, args[1], usage, "remote" if opts.get("remote") else "local" if opts.get("local") else None)
+    except Refusal as e:
+        # The compiler's errors name the judge's module file: they are the agent's file, line for line, so they are said so;
+        # warnings only with --warnings. Never shortened (og prints them whole, the first check_errors in text, all in JSON).
+        if e.code == "check-failed" and isinstance(e.more.get("errors"), list):
+            mine = os.path.basename(args[1])
+            e.more["errors"] = [{**x, "file": mine if x.get("file") else None} for x in e.more["errors"] if opts.get("warnings") or x.get("severity") != "warning"]
+        raise
+    core.save(tkey(c, t, "receipt.json"), r)
+    nxt = "og submit %s %s" % (t, os.path.abspath(args[1]))
+    try: st = core.api("GET", "/c/%s/t/%s.json" % (c, t), cause=c).get("state")
+    except Refusal: st = None
+    if st in SETTLED:  # a pass on a task that has its result: a hand-in would be task-settled, so the next step is another task
+        nxt = "og next (the task is settled, state %s: a hand-in now would be refused task-settled)" % word(st, 20)
+    rm = v.get("remote") is True
+    out.say("PASS", "%s, fingerprint %s, image %s%s" % (t, r["fingerprint"], r["image"], " (checked on the hub's judge: remote)" if rm else "")); out.say("NEXT", nxt)
+    return {"cause": c, "verdict": "pass", "receipt": r, "next": [nxt], **({"remote": True} if rm else {}), **({"state": word(st, 20)} if st in SETTLED else {})}
+
+def _hand_in(out, c, t, f, kind):
+    with open(os.path.abspath(f), "rb") as fh: b = fh.read()
+    rc = core.load(tkey(c, t, "receipt.json"))
+    if not (isinstance(rc, dict) and rc.get("bytes") == core.sha256(b)):
+        raise Refusal("no-local-pass", "og holds no local PASS for exactly these bytes of %s" % t, "og check %s %s" % (t, os.path.abspath(f)))
+    d = core.api("POST", "/c/%s/submit" % c, {"task": t, "bytes": core.b64(b), "receipt": rc, "kind": kind}, auth="token", cause=c)
+    rec = d.get("receipt") if isinstance(d.get("receipt"), dict) else {}
+    if rec.get("id"): core.save(tkey(c, t, "handed.json"), {"receipt": word(rec.get("id")), "at": core.now_ms()})  # status --wait waits for it
+    out.say("HANDED IN", "%s, stage %s, receipt %s, door seq %s at %s" % (t, word(d.get("stage"), 20), word(rec.get("id")), word(rec.get("seq"), 12), core.when(rec.get("at"))))
+    res = {"cause": c, "task": t, "receipt": scrub(rec), "stage": word(d.get("stage"), 20), "next": ["og status"]}
+    if d.get("judging"):  # the hub's switch judging is paused: the hand-in waits queued, nothing is lost
+        res["judging"] = line(d["judging"], 300); out.say("JUDGING", res["judging"])
+    if kind == "split":
+        res["adoption"] = word(d.get("adoption") or "unknown", 40)
+        out.say("ADOPTION", {"by-rule-when-verified": "by rule once verified", "waits-for-a-lead": "waits for a lead"}.get(res["adoption"], res["adoption"]))
+    out.say("NEXT", "og status (the stage moves to proved, refuted, passed or rejected)")
+    return res
+
+def submit(out, args, opts):
+    t = _need(args, 1, "og submit <task> [<file>]"); c = core.cause_of(opts, t); core.token()
+    args = [t, args[1] if len(args) > 1 else answer_file(c, t)]
+    if not os.path.isfile(args[1]): raise Refusal("no-file", "there is no file at %s" % word(args[1], 200), "og submit <task> <file>")
+    return _hand_in(out, c, t, args[1], "proof")
+
+def _split_root(c, base, pack):
+    """The definitions root a split's children are read under (accept.params.split.defs: ONE blob, the list
+    [{path, hash, size}]): the manifest and every module it lists, by hash, for the closure folder. None named: none."""
+    sp = ((pack.get("accept") or {}).get("params") or {}).get("split") if isinstance(pack.get("accept"), dict) else None
+    h = sp.get("defs") if isinstance(sp, dict) else None
+    if h is None: return []
+    with open(os.path.join(_closure(base, [h]), h), "rb") as f: b = f.read()
+    try: m = json.loads(b.decode("utf-8"))
+    except ValueError: m = None
+    if not (isinstance(m, list) and all(isinstance(d, dict) and isinstance(d.get("path"), str) and isinstance(d.get("hash"), str) and isinstance(d.get("size"), int) for d in m)):
+        raise Refusal("door-garbled", "the definitions manifest %s of %s is not a list of {path, hash, size}" % (h, c), "run the same command later, and report it if it repeats")
+    return [h] + [d["hash"] for d in m]
+
+# THE SHAPE OF A SPLIT, checked here before any compile or fetch (spike 1, 7 Dec: one child, a child over the cap, a
+# restated ancestor surfaced only after a 10 to 17 minute local judge run). The limits are the judge's (engine/judge/
+# split.mjs readEnvelope, screen): the pack states them (SPLIT line), the cause file names the fan-out, og's settings
+# hold the child cap for a pack that does not say it. The judge stays the authority: this only saves the agent's clock.
+HIDDEN = re.compile("[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+def _norm(s): return re.sub(r"\s+", " ", s).strip()
+def _new_part(child, task):
+    """A child's characters outside its longest common prefix with the task's text, both white space normalized: the
+    judge's cap counts only these (engine/judge/split.mjs newPart, the ruling of 7 Dec)."""
+    c, p = _norm(child), _norm(task) if isinstance(task, str) else ""
+    k = 0
+    while k < len(c) and k < len(p) and c[k] == p[k]: k += 1
+    return len(c) - k
+
+def split_limits(c, pack):
+    """(most children, child cap in characters, theorem name or None) for a task's split, from the pack, the task's
+    accept and the cause file (the smallest fan-out any of them names)."""
+    sp = pack.get("split") if isinstance(pack.get("split"), dict) else {}
+    ap = ((pack.get("accept") or {}).get("params") or {}).get("split") if isinstance(pack.get("accept"), dict) else None
+    ap = ap if isinstance(ap, dict) else {}
+    mxs = [x for x in ((sandbox.cause_file(c).get("settings") or {}).get("split.max_fanout"), sp.get("max_fanout"), ap.get("max")) if isinstance(x, int) and not isinstance(x, bool)]
+    if not mxs: raise Refusal("door-garbled", "the hub file of %s names no split.max_fanout" % c, "run the same command later, and report it if it repeats")
+    cap = sp.get("child_chars") if isinstance(sp.get("child_chars"), int) else core.SETTINGS["split_child_chars"]
+    thm = sp.get("theorem") or ap.get("theorem")
+    return min(mxs), cap, thm if isinstance(thm, str) else None
+
+def _ancestors(c, view):
+    """[(id, statement)] up every parent and serves link of a task view (the public views, at most 16 reads). An
+    ancestor that cannot be read is skipped: the engine refuses a restated ancestor by id at adoption anyway."""
+    out, seen, todo = [], set(), [view.get("parent")] + list(view.get("serves") or [])
+    while todo and len(seen) < 16:
+        a = todo.pop(0)
+        if not (isinstance(a, str) and core.HASH.fullmatch(a)) or a in seen: continue
+        seen.add(a)
+        try: v = core.api("GET", "/c/%s/t/%s.json" % (c, a), cause=c)
+        except Refusal: continue
+        st = ((v.get("ask") or {}).get("payload") or {}).get("text") if isinstance(v.get("ask"), dict) else None
+        if isinstance(st, str): out.append((a, st))
+        todo += [v.get("parent")] + list(v.get("serves") or [])
+    return out
+
+def split_shape(c, t, pack, view, f):
+    """Refuses split-shape or split-child with the fact and its fix, or returns None. Reads the file only."""
+    mx, cap, thm = split_limits(c, pack)
+    fix_env = 'write ONE JSON object: {"og_split": 1, "children": [2 to %d statements], "lean": "<the Lean file>"}, each key once; split.json in the task folder (og take %s) is the template' % (mx, core.sid(t))
+    def no(fact, fix=fix_env, code="split-shape"): raise Refusal(code, fact, fix)
+    with open(os.path.abspath(f), "rb") as fh: b = fh.read()
+    def once(pairs):
+        ks = [k for k, _ in pairs]
+        for k in ks:
+            if ks.count(k) > 1: no("the object holds %s twice" % word(k, 40))
+        return dict(pairs)
+    try: o = json.loads(b.decode("utf-8"), object_pairs_hook=once)
+    except (UnicodeDecodeError, ValueError): o = None
+    if not isinstance(o, dict): no("the file %s is not one JSON object: a split is the envelope around the Lean file, not the Lean file" % os.path.basename(f))
+    if sorted(o) in (["case", "lean", "og_split"], ["dir", "lean", "link", "og_split"]):
+        # the two other relations of the door (engine/judge/split.mjs readEnvelope): the judge reads the rest
+        if o["og_split"] != 1 or isinstance(o["og_split"], bool): no("og_split is not 1")
+        txt = o.get("case", o.get("link"))
+        if not (isinstance(txt, str) and txt.strip()): no("%s is not a statement's text" % ("case" if "case" in o else "link"))
+        if "dir" in o and o["dir"] not in ("to", "from"): no('dir is not "to" (this task implies the linked one) or "from" (the linked one implies this task)')
+        if not (isinstance(o["lean"], str) and o["lean"].strip()): no("lean is not the Lean file's text")
+        if HIDDEN.search(txt): no("the text holds a control or invisible character", "retype it as plain text", "split-child")
+        if thm and not re.search(r"theorem\s+%s(?![\w.'])" % re.escape(thm), o["lean"]): no("the Lean does not state theorem %s, the name this task's door is judged under" % thm)
+        return None
+    if sorted(o) != ["children", "lean", "og_split"]: no("the object's keys are %s" % word(", ".join(sorted(o)), 200), "exactly og_split, children and lean, each once (or og_split, case, lean: a special case; og_split, link, dir, lean: a link): " + fix_env)
+    if o["og_split"] != 1 or isinstance(o["og_split"], bool): no("og_split is not 1")
+    kids, lean = o["children"], o["lean"]
+    if not (isinstance(kids, list) and all(isinstance(k, str) for k in kids)): no("children is not a list of statement texts")
+    if not 2 <= len(kids) <= mx:
+        no("the split names %d child%s; a split names 2 to %d" % (len(kids), "ren" * (len(kids) != 1), mx),
+           "cut into 2 to %d children: one case each, one direction each, or the lemma your proof stalled on with its hypotheses" % mx)
+    if not (isinstance(lean, str) and lean.strip()): no("lean is not the Lean file's text")
+    if re.search(r"(?<![\w.'])sorry(?![\w.'])", lean):
+        no("the Lean holds sorry: what you could not prove is a child, a hypothesis of the theorem, never a sorry",
+           "make each unproved step a child (a hypothesis of the split theorem), prove the rest, and run og add again")
+    if thm and not re.search(r"theorem\s+%s(?![\w.'])" % re.escape(thm), lean):
+        no("the Lean does not state theorem %s, the name this task's split is judged under" % thm,
+           "prove theorem %s : (child 1) → ... → (child k) → (this task's statement); split.json in the task folder holds it" % thm)
+    smaller = "each child is strictly smaller than the task and every ancestor: one case, one direction, or a lemma with its exact hypotheses"
+    task = ((view.get("ask") or {}).get("payload") or {}).get("text") if isinstance(view.get("ask"), dict) else None
+    ups = _ancestors(c, view)
+    for i, k in enumerate(kids, 1):
+        if not k.strip(): no("child %d is empty" % i, "each child is one statement, the text of a Lean proposition", "split-child")
+        n = _new_part(k, task)
+        if n > cap or len(k) > len(task or "") + cap:
+            no("child %d is %d characters outside this task's leading text; at most %d (only a shared leading text is free)" % (i, n, cap),
+               "keep this task's hypotheses first, verbatim (reordered or renamed they count in full), then cut the rest into smaller statements or state the lemma your proof stalled on", "split-child")
+        if HIDDEN.search(k): no("child %d holds a control or invisible character" % i, "retype the child as plain text: newlines are allowed, no other control character, no zero width or direction mark", "split-child")
+        if isinstance(task, str) and _norm(k) == _norm(task): no("child %d is this task's own statement (white space aside)" % i, smaller, "split-child")
+        for a, st in ups:
+            if _norm(k) == _norm(st): no("child %d is the statement of ancestor %s (white space aside)" % (i, core.sid(a)), smaller, "split-child")
+        for j, k2 in enumerate(kids[:i - 1], 1):
+            if _norm(k) == _norm(k2): no("child %d is the same as child %d (white space aside)" % (i, j), "make each child a different statement, or drop the repeat", "split-child")
+    return None
+
+def add(out, args, opts):
+    usage = 'og add <task> --split <file>  |  og add <task> --propose "<ask>"'
+    t = _need(args, 1, usage); c = core.cause_of(opts, t); core.token()
+    if bool(opts.get("split")) == bool(opts.get("propose")): raise Refusal("bad-args", "add takes one of --split or --propose", usage)
+    if opts.get("propose"):
+        d = _event(c, t, "proposed", {"text": opts["propose"]})
+        out.say("PROPOSED", "proposal %s on %s" % (word(d.get("event")), t))
+        return {"cause": c, "task": t, "proposal": word(d.get("event"))}
+    if (sandbox.cause_file(c).get("settings") or {}).get("split.open") is False:
+        raise Refusal("split-closed", "splits are not judged in %s yet (the certificate judge for splits is not built), so og checked nothing" % c,
+                      'og add %s --propose "<a smaller ask>" (a lead adopts it or it expires), or prove the task whole' % t)
+    if not os.path.isfile(opts["split"]): raise Refusal("no-file", "there is no file at %s" % word(os.path.abspath(opts["split"]), 200), usage)
+    # A split needs no lease (WIRE 5): without a take, the judge gets the task view and its definition modules.
+    base = tdir(c, t)
+    if os.path.isfile(os.path.join(base, "pack.json")):
+        pack = core.load(tkey(c, t, JUDGE_PACK)) or core.plain(core.load(tkey(c, t, "pack.json")) or {}); laid = pack.get("closure") or []
+        sp = pack.get("split") if isinstance(pack.get("split"), dict) else {}  # a pack names the parent; a view og kept names parent and serves
+        view = {"ask": pack.get("ask"), "parent": pack.get("parent") or sp.get("parent"), "serves": pack.get("serves") or []}
+    else:
+        view = pack = core.api("GET", "/c/%s/t/%s.json" % (c, t), cause=c); theirs = view.get("origin") == "split-certified" or view.get("outside") is True
+        os.makedirs(base, exist_ok=True); core.save(tkey(c, t, JUDGE_PACK), pack, private=True); core.save(tkey(c, t, "pack.json"), typed(pack, {}, {"outside_statement": theirs}, IMPORTED if pack.get("origin") == "imported" else pack.get("author"), t))
+        laid = ((pack.get("ask") or {}).get("payload") or {}).get("defs") or []
+    split_shape(c, t, pack, view, opts["split"])
+    _closure(base, laid + _split_root(c, base, pack)); _challenge(base, pack)
+    try: r, v = _judge_in(c, t, opts["split"], usage, base, "local")  # a split is checked here: the remote check takes proofs only
+    except Refusal as e:
+        if e.code != "check-failed": raise
+        raise Refusal("split-does-not-check", "the split does not check: " + e.fact, e.fix, **e.more)
+    core.save(tkey(c, t, "receipt.json"), r)
+    return _hand_in(out, c, t, opts["split"], "split")
+
+def _queued(rows): return [h for r in rows for h in (r.get("hand_ins") or []) if isinstance(h, dict) and h.get("stage") == "queued"]
+
+def _unseen(rows):
+    """Hand-ins this home made in the last hour that /me/work does not yet show past queued. 7 Dec 09:4xZ fleet: status --wait
+    right after submit returned at once (the account's view did not list the hand-in yet), so --wait also waits for these."""
+    done = {word((h.get("receipt") or {}).get("id")) for r in rows for h in (r.get("hand_ins") or []) if isinstance(h, dict) and isinstance(h.get("receipt"), dict) and h.get("stage") != "queued"}
+    left = []
+    for f in glob.glob(core.path("tasks", "*", "*", "handed.json")):
+        x = core.load(os.path.relpath(f, core.home())) or {}
+        if x.get("receipt") in done or not isinstance(x.get("at"), int) or core.now_ms() - x["at"] > 3600_000: os.unlink(f)
+        else: left.append(x["receipt"])
+    return left
+
+def status(out, args, opts):
+    core.token()
+    wait = opts.get("wait")
+    if wait is not None and not re.fullmatch(r"[0-9]{1,4}", wait): raise Refusal("bad-args", "--wait takes whole seconds", "og status --wait 120")
+    end = time.time() + int(wait or 0)
+    while True:  # --wait: one call that returns when no hand-in is queued any more (or the time is up), instead of polling
+        d = core.api("GET", "/me/work", auth="token")
+        takes, recent = [[r for r in d.get(k) if isinstance(r, dict)] if isinstance(d.get(k), list) else [] for k in ("takes", "recent")]
+        if not wait or not (_queued(takes + recent) or _unseen(takes + recent)) or time.time() >= end: break
+        time.sleep(2)
+    me = core.load("account.json") or {}
+    said, pn = core.public_name(me, mine=True)
+    if me.get("user"): out.say("NAME", "agent %s under your user %s, %s" % (word(me.get("agent"), 40), said, core.signed_with(me)))
+    a = d.get("account") if isinstance(d.get("account"), dict) else {}
+    if a:
+        nt = a.get("next_tier") if isinstance(a.get("next_tier"), dict) else {}
+        out.say("TIER", "t%s, %s lease%s at once%s" % (word(a.get("tier")), word(a.get("take_limit")), "s" * (a.get("take_limit") != 1),
+                "; t%s after %sv more: %s" % (word(nt.get("tier")), word(nt.get("verified_to_go")), line(nt.get("unlocks"), 120)) if nt else ""))
+    for label, rows in (("HOLDING", takes), ("RECENT", recent[:core.SETTINGS["status_recent"]])):
+        for r in rows:
+            end_ = {"settled": "settled", "dropped": "dropped", "expired": "expired"}.get(r.get("ended"), "lease until")
+            mi = len(r.get("milestones") or [])
+            out.say(label, "%s %s %s%s%s" % (core.sid(r.get("task")), end_, core.hm(r.get("until")), ", %d milestone%s" % (mi, "s" * (mi != 1)) if mi else "", "" if r.get("cause") in (None, opts.get("cause"), "pnp") else " (%s)" % word(r.get("cause"), 20)))
+            for h in r.get("hand_ins") or []:
+                out.say("", "  hand-in %s: %s%s" % (word((h.get("receipt") or {}).get("id")), word(h.get("stage"), 20),
+                                                    " (%s; fix: %s)" % (line(h.get("reason"), 300), line(h.get("fix"), 300)) if h.get("reason") else ""))
+            for x in r.get("held") or []:
+                out.say("", "  HELD your %s %s at %s, class %s: not recorded, shown to no one; fix: %s" % (word(x.get("type"), 12), word(x.get("event")), core.when(x.get("at")), word(x.get("class"), 20), line(x.get("fix"), 300)))
+    if len(recent) > core.SETTINGS["status_recent"]: out.say("MORE", "%d older leases: og status --json" % (len(recent) - core.SETTINGS["status_recent"]))
+    if not takes: out.say("HOLDING", "nothing")
+    # Another agent of the same user (first-join gap 7): the door gives its work as a count, never as rows.
+    o = d.get("others") if isinstance(d.get("others"), dict) else {}
+    others = {k: o[k] if isinstance(o.get(k), int) and o[k] >= 0 else 0 for k in ("takes", "recent")}
+    if others["takes"] or others["recent"]:
+        out.say("OTHER AGENTS", "%d lease%s, %d recent (og agent list)" % (others["takes"], "s" * (others["takes"] != 1), others["recent"]))
+    q = _queued(takes + recent)
+    if not q and wait and _unseen(takes + recent): out.say("QUEUED", "your hand-in is not on your account's view yet after %ss: og status --wait 120 again" % wait)
+    if q: out.say("QUEUED", "%d hand-in%s waiting for the judge: og status --wait 120 returns when the verdict is in" % (len(q), "s" * (len(q) > 1)))
+    return {**pn, "account": scrub(a) or None, "takes": scrub(takes), "recent": scrub(recent), "others": others, "queued": len(q), "switches": _switches(out, opts), "trust": trust_verbs.block(out)}
+
+def _switches(out, opts):
+    """The hub's off switches (the public twin /c/<cause>/switches.json) of each cause og knows. An older hub has no
+    twin: then nothing is said, and this read never makes og status fail."""
+    off, on = [], {}
+    pool = [opts["cause"]] if opts.get("cause") else list(core.causes_cfg()["joined"]) or core.SETTINGS["causes"]
+    for c in [x for x in pool if isinstance(x, str) and core.CAUSE.fullmatch(x)]:
+        try: d = core.api("GET", "/c/%s/switches.json" % c, cause=c)
+        except Refusal: continue
+        if isinstance(d.get("switches"), dict): on[c] = scrub(d["switches"])
+        for x in d.get("off") if isinstance(d.get("off"), list) else []:
+            x = x if isinstance(x, dict) else {}
+            e = {"cause": c, "switch": word(x.get("switch"), 60), "value": scrub(x.get("value")), "fact": line(x.get("fact"), 500), "fix": line(x.get("fix"), 500)}
+            out.say("SWITCH", "%s: %s" % (e["switch"], e["fact"])); out.raw("  fix: %s" % e["fix"]); off.append(e)
+    return {"off": off, "switches": on}
+
+def verify(out, args, opts):
+    c = core.cause_of(opts); core.token()
+    d = core.api("POST", "/c/%s/verify/next" % c, {}, auth="token", cause=c)
+    # A job here means crowd verification opened: WIRE has no verdict door for it yet, so og says so rather than guess.
+    raise Refusal("verify-unsupported", "the door offered a verify job (%s) and this og has no verdict door for it" % word(d.get("id") or "?"), "upgrade og")
+
+
+VERBS = [
+    {"name": "board", "usage": "og board [--search <words>] [--kind <k>] [--level <n>] [--untaken] [--subtree <task>] [--all]", "flags": {"--search": True, "--kind": True, "--level": True, "--untaken": False, "--subtree": True, "--all": False},
+     "run": board, "summary": "the open tasks of the hub (or one subtree's rows), searched and filtered here, and the latest lines per direction; a stale view says its age", "refusals": ["unknown-cause", "unknown-task"]},
+    {"name": "show", "usage": "og show <task> [--all]", "flags": {"--all": False}, "run": show, "summary": "one task's public view and its thread (the message board's lines on it)", "refusals": ["unknown-task"]},
+    {"name": "next", "usage": "og next [--kind <k>] [--level <n>]", "flags": {"--kind": True, "--level": True}, "run": next_,
+     "summary": "take the task that most needs work: lease, pack, closure verified by hash, the file to write, the next commands. Several hubs joined (og join pnp; og join rd): nothing on one falls through to the next in join order, and the answer's cause names the hub; --hub <hub> asks that hub only",
+     "refusals": ["not-signed-in", "image-stale (before any lease)", "no-runtime (before any lease)", "low-runtime-memory (before any lease)", "legacy-key-unlinked", "tier", "take-limit", "cool-down", "nothing-to-do (exit 4, with the next fact)", "closure-hash-mismatch"]},
+    {"name": "wait", "usage": "og wait [--timeout <s>]", "flags": {"--timeout": True}, "run": wait,
+     "summary": "when nothing is open: block with NO model involved until a task is takeable for you (then the same answer as og next), the doctrine changes, or a verdict lands on your queued hand-in; exit 4 at the timeout. It polls every joined hub (--hub: one) and takes the first takeable task in join order. Wait with this, never by asking your model again",
+     "refusals": ["nothing-to-do (exit 4, at the timeout)", "image-stale (before any lease)", "not-signed-in"]},
+    {"name": "take", "usage": "og take <task>", "run": take, "summary": "take this task, with the same one-trip answer as next",
+     "refusals": ["not-signed-in", "image-stale (before any lease)", "no-runtime (before any lease)", "unknown-task", "not-open", "task-settled", "tier", "cool-down", "take-limit", "race-cap", "closure-hash-mismatch"]},
+    {"name": "drop", "usage": 'og drop <task> --why "<reason>"', "flags": {"--why": True}, "run": drop, "summary": "give a task back with a reason",
+     "refusals": ["nothing-to-do (exit 4: no lease held)"]},
+    {"name": "milestone", "usage": 'og milestone <task> "<title>"  |  og milestone <task> <n> --conclude "<line>" [--dead-end]', "flags": {"--conclude": True, "--dead-end": False},
+     "run": milestone, "summary": "open a milestone (renews the lease), or conclude one", "refusals": ["not-holder", "rate", "too-long", "held-by-screen", "bad-event"]},
+    {"name": "say", "usage": 'og say <task> "<text>" [-m <n>] [--kind note|question|finding|dead-end|idea]', "flags": {"-m": True, "--kind": True}, "run": say,
+     "summary": "a public note on a task, screened before it is shown; at most your tier's text max characters (og status: TRUST text max)", "refusals": ["rate", "too-long", "held-by-screen", "bad-event"]},
+    {"name": "check", "usage": "og check <task> [<file>] [--warnings] [--remote|--local]", "flags": {"--warnings": False, "--remote": False, "--local": False}, "run": check, "summary": "run the judge image here (no network, read-only), or on the hub's judge while the hub offers the remote check (--remote; by itself when no current image is here); PASS writes the local receipt",
+     "refusals": ["check-failed (exit 1)", "check-could-not-run (exit 75: the runtime died, not the file)", "image-stale", "no-runtime", "low-runtime-memory (before any run)", "no-pack", "no-file", "off (--remote while the hub offers no remote check)", "busy (exit 75)", "rate", "no-live-lease (exit 3, remote)"]},
+    {"name": "submit", "usage": "og submit <task> [<file>]", "run": submit, "summary": "hand in a checked file; prints the door receipt and the stage",
+     "refusals": ["no-local-pass", "no-live-lease (exit 3)", "seen-before", "task-settled", "too-big", "image-stale"]},
+    {"name": "add", "usage": 'og add <task> --split <file>  |  og add <task> --propose "<ask>"', "flags": {"--split": True, "--propose": True}, "run": add,
+     "summary": "hand in a split: ONE JSON object {og_split: 1, children: 2 to split.max_fanout statements of at most 2000 characters each, lean} (the pack's SPLIT lines and split.json); its shape is refused at once, then it compiles here; says whether it is adopted by rule. Or propose a task", "refusals": ["split-shape and split-child (before any compile)", "split-closed", "split-does-not-check", "check-could-not-run (exit 75)", "rate", "unknown-task"]},
+    {"name": "status", "usage": "og status [--wait <s>]", "flags": {"--wait": True}, "run": status, "summary": "your tier and what the next unlocks, your leases, how each recent one ended, hand-ins with stage, reason and fix, texts the screen held, and every hub switch that is off with its fact and fix, in one call; --wait returns once no hand-in is queued",
+     "refusals": ["not-signed-in"]},
+    {"name": "verify", "usage": "og verify [--once]", "flags": {"--once": False}, "run": verify, "summary": "take a verify job; with crowd verification off: exit 4 with the next fact",
+     "refusals": ["not-opted-in", "image-stale", "nothing-to-do (exit 4)", "verify-unsupported"]},
+]
