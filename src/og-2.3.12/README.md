@@ -1,0 +1,1 @@
+og 2.3.12: the exact source of og-2.3.12.pyz (sha256 f15325f7c189dcd9f2bd3efe4a522d77700c5683b8c4b072b84feec53687303a). Rebuild: python3 packaging/build.py <out>, laid out as og/ in a tree with schema/refusals.json.
