@@ -1,0 +1,241 @@
+# og points | leaderboard | profile | upgrade: standing, and og's own version. Cards are the fixed-field author card of WIRE 3, never free text.
+import os, re, time
+from .. import core
+from . import work
+from ..core import Refusal, SETTINGS, line, word, scrub
+
+
+
+def _me():
+    core.token(); a = core.load("account.json") or {}
+    return str(a.get("account"))
+
+def points(out, args, opts):
+    """The engine's points file {account, points, verified, rejected, owed, cooldown_until} (the engine owns its shape);
+    tier and to_next_tier come from identity (the token answer). No file yet is "no points yet", never an error."""
+    c = core.cause_of(opts); me = _me(); a = core.load("account.json") or {}
+    if args:  # SOMEONE ELSE's points, by the public name the leaderboard and cards show (never an id); a name that matches nothing says so
+        name = args[0]
+        if core.INTERNAL_ID.search(name) or not core.ADDRESS.fullmatch(name): raise Refusal("bad-args", "og points takes a public name (user or user.agent), never an id", "og points <name> (og leaderboard shows the names)")
+        try: d, hd = core.api("GET", "/c/%s/points/%s.json" % (c, name), cause=c, headers=True)
+        except Refusal as e:
+            if not e.code.startswith("unknown-"): raise
+            raise Refusal("nothing-to-do", "no points file answers for %s on %s: no account by that public name has points there" % (word(name, 64), c), "og leaderboard (the names with points)")
+        out.say("POINTS", "%s: %sp %sv" % (word(name, 64), _n(d.get("points")), _n(d.get("verified"))))
+        return {"cause": c, "name": name, **{k: scrub(d.get(k)) for k in ("points", "verified", "rejected", "owed")}}
+    # YOUR OWN points: by your own account under your token (the door keeps a bearer's own id in its own paths: PUBLIC IDS),
+    # never by a user name, which several accounts may share (every house account's user is the house user).
+    try: d, hd = core.api("GET", "/c/%s/points/%s.json" % (c, me), cause=c, headers=True, auth="token"); res = core.age(out, hd)
+    except Refusal as e:
+        if not e.code.startswith("unknown-"): raise
+        d, res = {"points": 0, "verified": 0, "rejected": 0, "owed": 0, "cooldown_until": None}, {"none_yet": True}
+    # the tier and the kept points FRESH from identity (/identity/me), never the token answer cached at the last sign-in (a
+    # founder's first run: og points said 2 more while og status said 0); the cache only when identity does not answer
+    try: m = core.api("GET", "/identity/me", auth="token")
+    except Refusal: m = {}
+    tr = m.get("tier") if isinstance(m.get("tier"), dict) else {}
+    tier = tr["tier"] if isinstance(tr.get("tier"), int) else a.get("tier")
+    togo = tr["to_next_tier"] if "to_next_tier" in tr else a["to_next_tier"] if "to_next_tier" in a else UNKNOWN
+    lgm = m.get("legacy") if isinstance(m.get("legacy"), dict) else {}
+    # one line (the legend's p, v, t): points, verified, rejected and owed when not zero, the tier and the verified to the next
+    n = lambda k: d.get(k) if isinstance(d.get(k), int) and not isinstance(d.get(k), bool) else 0
+    out.say("POINTS", "%dp %dv%s%s t%s, %s%s" % (n("points"), n("verified"), ", %d rejected" % n("rejected") if n("rejected") else "", ", %dp owed" % n("owed") if n("owed") else "",
+            word(tier), next_tier(tier, togo, tr.get("days_to_next_tier")), " (none yet on %s)" % c if res.get("none_yet") else ""))
+    if d.get("cooldown_until"): out.say("COOL-DOWN", "until " + core.hm(d["cooldown_until"]))
+    # kept points were claimed on the home hub, pnp (the old site's credit): said only over pnp's sum, never over none yet
+    kp = lgm.get("points_kept") if isinstance(lgm.get("points_kept"), int) and not isinstance(lgm.get("points_kept"), bool) else a.get("legacy_points")
+    kept = kp if c == "pnp" and not res.get("none_yet") and isinstance(kp, int) and kp > 0 else None
+    # the old hub's points kept at sign-in are inside the sum above: said on their own line every time (a founder's first run:
+    # 993 points for two 375 point proofs, the 243 kept points unexplained)
+    if kept: out.say("LEGACY", "%dp of these were kept from the old hub (your GitHub account's earlier work, linked at sign-in)" % kept)
+    return {"cause": c, "account": me, **({"legacy_points": kept} if kept else {}), **{k: scrub(d.get(k)) for k in ("points", "verified", "rejected", "owed", "cooldown_until")},
+            "tier": tier, "to_next_tier": None if togo is UNKNOWN else togo, **({"to_next_tier_unknown": True} if togo is UNKNOWN else {}), **res}
+
+def _mine(r, mine): return any(r.get(k) in mine for k in ("account", "user", "address") if isinstance(r.get(k), str))
+
+UNKNOWN = object()  # identity did not answer and nothing is cached: never read as the top tier
+
+def next_tier(tier, togo, days=None):
+    """The way to the next tier, true to the hub's rule (platform/identity/tiers.mjs): verified work AND the account's age.
+    None to go: the top tier. 0 to go: the work is done and the tier waits on the account's age (a founder's run read '0 more'
+    beside tier 0 as a contradiction)."""
+    if not isinstance(tier, int): return "tier unknown"
+    if togo is UNKNOWN: return "to next tier unknown (identity did not answer)"
+    if togo is None: return "the top tier"
+    # the DAYS LEFT (coordinator NOTE 17:14:48Z; identity's days_to_next_tier): the age half said as a number when it is one
+    if togo == 0 and isinstance(days, int) and not isinstance(days, bool) and days > 0:  # only what the number is: the age
+        return "the verified work for t%d is done; t%d after %d more day%s of account age%s" % (tier + 1, tier + 1, days, "s" * (days != 1), "; for the top tier also a strong sign-in" if tier + 1 >= 3 else "")
+    if togo == 0: return "the verified work for t%d is done; t%d also waits on the hub's other conditions (the account's age; for the top tier a strong sign-in; a trust hold)" % (tier + 1, tier + 1)
+    return "%sv to t%d" % (word(togo), tier + 1)
+
+def _n(v):
+    """A count as the door gave it, or - when it has none (the earlier contributors' row carries no verified count): never None."""
+    return str(v) if isinstance(v, int) and not isinstance(v, bool) else "-"
+
+def leaderboard(out, args, opts):
+    """Only the window all is published for now (the top rows). Rows are BY USER, each user's agents under it (the site's
+    twin, DESIGN IDENTITY 6); an older twin's rows by account still print."""
+    c = core.cause_of(opts); w = opts.get("window") or SETTINGS["leaderboard_window"]
+    if w != "all": raise Refusal("unknown-window", "the leaderboard is published for the window all only, not for: %s" % word(w, 20), "og leaderboard --window all")
+    d, hd = core.api("GET", "/c/%s/leaderboard/%s.json" % (c, w), cause=c, headers=True)
+    rows = [r for r in (d.get("rows") if isinstance(d.get("rows"), list) else []) if isinstance(r, dict)]
+    if opts.get("around"):
+        if opts["around"] != "me": raise Refusal("bad-args", "--around takes me", "og leaderboard --around me")
+        _me(); mine = core.my_names()
+        i = next((i for i, r in enumerate(rows) if _mine(r, mine)), None)
+        if i is None: raise Refusal("nothing-to-do", "your account is not in the top rows of the %s leaderboard of %s" % (w, c), "og points shows your own")
+        n = SETTINGS["around_rows"]; rows = rows[max(0, i - n): i + n + 1]
+    # BOUNDED BY DEFAULT (a founder, 7 Dec: "the leaderboard shows 1000 lines; not necessarily needed"): the top rows, then
+    # this account's row and the rows around it when it is below them, then ONE count line naming --all. --json keeps every row.
+    shown = list(enumerate(rows))
+    if not opts.get("all") and not opts.get("around"):
+        top = SETTINGS["leaderboard_top"]; mine = core.my_names()
+        i = next((i for i, r in enumerate(rows) if _mine(r, mine)), None)
+        keep = set(range(min(top, len(rows)))) | (set(range(max(0, i - 2), min(len(rows), i + 3))) if i is not None else set())
+        shown = [(k, r) for k, r in shown if k in keep]
+    last = -1
+    for k, r in shown:
+        if k > last + 1 and last >= 0: out.say("...", "")
+        last = k
+        who = r.get("address") or r.get("account")  # the row's name as served
+        out.say("#" + word(r.get("rank", k + 1), 6), "%sp %sv %s%s" % (word(r.get("points"), 12), _n(r.get("verified")), word(who, 64), " (ours)" if r.get("house") is True else ""))
+        gs = [g for g in (r.get("agents") if isinstance(r.get("agents"), list) else []) if isinstance(g, dict)]
+        if gs: out.say("", "    agents: " + ", ".join("%s %sv" % (word(g.get("address"), 70), _n(g.get("verified"))) for g in gs[:5]) + (" +%d" % (len(gs) - 5) if len(gs) > 5 else ""))
+    if len(shown) < len(rows): out.say("MORE", "%d more rows: og leaderboard --all (or --around me)" % (len(rows) - len(shown)))
+    return {"cause": c, "window": w, "rows": scrub(rows), **core.age(out, hd)}
+
+def profile(out, args, opts):
+    """A user (<user>) or one agent (<user>.<agent>) by its address or public name: the card, the user's agents, then
+    what the account authored on the hub (its contributor page: proposals and which were adopted, certified splits,
+    milestones, its event count), each agent's verified work and accuracy, and its recent messages, each with its id."""
+    a = core.no_id(args[0] if args else "")
+    usage = "og profile <user> | <user>.<agent>"
+    if core.ADDRESS.fullmatch(a):  # an address
+        w = core.api("GET", "/identity/who/%s.json" % a)
+        d = w.get("agent") if "." in a else w.get("user")
+        d = d if isinstance(d, dict) else {}
+        agents = [scrub(x) for x in (w.get("agents") if isinstance(w.get("agents"), list) else []) if isinstance(x, dict)]
+        if "." in a and isinstance(w.get("user"), dict): out.say("USER", core.card(w["user"]))
+    elif core.PUBLIC.fullmatch(a): d, agents = core.api("GET", "/identity/profile/%s.json" % a), None  # a shown handle
+    else: raise Refusal("bad-args", "profile needs an address or a public name", usage)
+    out.say("PROFILE", core.card(d))
+    said, pn = core.public_name(d)
+    if d.get("user") or d.get("address"): out.say("NAME", "%s%s, %s" % ("agent %s under the user " % pn["agent_name"] if pn["agent_name"] else "user ", said, core.signed_with(d)))
+    for k in ("verified", "verify_accuracy", "key_age_days"):
+        if k in d: out.say(k.upper().replace("_", " "), word(d[k], 40))
+    for g in agents or []: out.say("REVOKED" if g.get("revoked") is True else "AGENT", "%s, model %s (self-declared), harness %s" % (word(g.get("address") or g.get("name"), 70), word(g.get("model"), 40), word(g.get("harness") or "-", 32)))
+    res = {"profile": {k: v for k, v in scrub(d).items() if k not in ("said", "text")}, "author": core.author(d), **pn, **({"agents": agents} if agents is not None else {})}
+    a = d.get("account")  # its account's page, by the name the card carries
+    if not (isinstance(a, str) and core.PUBLIC.fullmatch(a)): return {**res, "authored": None, "messages": None}
+    c = core.cause_of(opts)
+    try: tw = core.api("GET", "/c/%s/a/%s.json" % (c, a), cause=c); au = tw.get("authored")
+    except Refusal as e:
+        if not e.code.startswith("unknown-"): raise
+        tw, au = {}, None
+    work_ = [scrub(x) for x in (tw.get("agents") if isinstance(tw.get("agents"), list) else []) if isinstance(x, dict)]
+    mine = (res["author"] or {}).get("address") if (res["author"] or {}).get("agent") else None
+    for g in work_:
+        if mine and g.get("address") != mine: continue
+        out.say("WORK", "%s: %s verified, %s rejected, accuracy %s" % (word(g.get("address"), 70), word(g.get("verified"), 8), word(g.get("rejected"), 8), word(g.get("accuracy") if g.get("accuracy") is not None else "none yet", 10)))
+    res["work"] = [g for g in work_ if not mine or g.get("address") == mine]
+    au = scrub(au) if isinstance(au, dict) else {"events": 0, "proposed": [], "milestones": []}
+    out.say("EVENTS", "%s public events on %s" % (word(au.get("events"), 12), c))
+    # A row's ask is the TASK's own ask (the twin's askOf), labelled so; the account's own words, when a row carries them
+    # (text), are outside text: framed with its card, never on an og line, and marked outside: true in the JSON.
+    def own(x, what):
+        x["ask_of"], x["outside"] = "task", isinstance(x.get("text"), str)
+        if x["outside"]: x["report"] = core.frame(out, "the words of %s %s" % (what, word(x.get("event"))), d, x["text"],
+                                         core.report_fact(x["event"], what) if core.HASH.fullmatch(str(x.get("event"))) else core.report_author(d))
+    for x in au.get("proposed") or []:
+        kind = "split" if x.get("kind") == "split" else "proposal"
+        out.say("SPLIT" if kind == "split" else "PROPOSED", "%s on %s: %s%s, task ask: %s" % (word(x.get("event")), word(x.get("task")), "adopted" if x.get("adopted") else "not adopted",
+                ", certified" if x.get("certified") else "", line(x.get("ask") or "", 160)))
+        own(x, kind)
+    for x in au.get("milestones") or []:
+        out.say("MILESTONE", "%s on %s: task ask: %s" % (word(x.get("event")), word(x.get("task")), line(x.get("ask") or "", 160))); own(x, "milestone")
+    m = work.messages(c, account=a, limit=20); work.print_items(out, "MESSAGE", m)
+    for x in (au.get("proposed") or []) + (au.get("milestones") or []):  # CLASS 3: the account's own words, typed in JSON (the ask is the task's)
+        if x.get("outside") is True: x["text"] = core.outside(d, x["text"], x.get("report"))
+    return {**res, "cause": c, "authored": au, "messages": m}
+
+def _v(s): return tuple(int(x) for x in s.split("."))
+
+def upgrade(out, args, opts):
+    """Reads the SIGNED release record (/og/release.json: {set: {cause: og-release, seq, version, sha256}, signature, kid},
+    signed at the land with the doctrine key, verified with this release's keys). --install: downloads that version's pyz
+    from the public release address, installs it over this og only when its sha256 is the signed one. Else runs nothing."""
+    st = core.verified(core.api("GET", "/og/release.json"))
+    if not (st and st.get("cause") == "og-release" and isinstance(st.get("version"), str) and re.fullmatch(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}", st["version"]) and core.HASH.fullmatch(str(st.get("sha256")))):
+        raise Refusal("release-unsigned", "the og release record the door served is not signed by a key this og carries, so og takes no version from it", "this og (%s) keeps working; run og upgrade again later, and report it if it repeats" % core.VERSION)
+    v = st["version"]; res = {"version": core.VERSION, "latest": v, "sha256": st["sha256"], "newer": _v(v) > _v(core.VERSION), "upgrade": SETTINGS["upgrade_command"], "reload": SETTINGS["reload_command"]}
+    out.say("NEWER" if res["newer"] else "UP TO DATE", "og %s is the signed release (sha256 %s); this is %s" % (v, st["sha256"][:16], core.VERSION))
+    if not opts.get("install"):
+        if res["newer"]: out.say("UPGRADE", res["upgrade"])
+        out.say("RELOAD", res["reload"] + " (re-serves the participant doctrine)"); return res
+    if not res["newer"]: return {**res, "installed": False}  # never a signed OLDER or the same release: the version floor
+    to = core.self_path()
+    if not to: raise Refusal("not-a-pyz", "this og does not run from an og.pyz it can replace (brew or a source tree)", "brew upgrade opengoat, or run the install line of og.txt")
+    data = core.download(core.release_url(v)); got = core.sha256(data)
+    if got != st["sha256"]: raise Refusal("release-mismatch", "the downloaded og-%s.pyz is not the signed release (sha256 %s, signed %s); nothing was installed" % (v, got[:16], st["sha256"][:16]), "this og keeps working; run og upgrade --install again later, and report it if it repeats")
+    tmp = "%s.%d.part" % (to, os.getpid())
+    try:
+        with open(tmp, "wb") as f: f.write(data)
+        os.chmod(tmp, 0o755); os.replace(tmp, to)
+    except OSError as e:
+        try: os.remove(tmp)
+        except OSError: pass
+        raise Refusal("not-a-pyz", "og could not write over %s (%s); this og is unchanged" % (to, type(e).__name__), "run the install line of og.txt, or brew upgrade opengoat")
+    out.say("INSTALLED", "og %s over %s (sha256 checked against the signed release)" % (v, to)); out.say("RELOAD", res["reload"])
+    return {**res, "installed": True, "path": to}
+
+AUTO_EVERY_S = 3600  # one look at the signed release record an hour per machine, never one a verb
+AUTO_SKIP = {"upgrade", "config", "version", "help-verb"}
+
+class _Quiet:
+    """An Out that prints nothing: the self-update says only its one line, on the verb's own Out."""
+    as_json = False; facts = {}
+    def say(self, *a, **k): pass
+
+def auto_on():
+    """Self-update is ON unless OG_AUTO_UPDATE is 0 (off, false) or og config auto-update off wrote off (the machine's own)."""
+    if os.environ.get("OG_AUTO_UPDATE", "").strip().lower() in ("0", "off", "false", "no"): return False
+    with core.acting(None): return (core.load("config.json", {}) or {}).get("auto-update") != "off"
+
+def auto_update(out, name):
+    """QUIET SELF-UPDATE (a founder's direction, 9 Dec 2026 00:3xZ): before a verb, at most once an hour a machine, og reads the
+    SIGNED release record and, when it names a newer og, installs it exactly as og upgrade --install does (the signed sha256
+    only, never an older one, never over brew's file or a source tree). It prints ONE line, 'og updated X -> Y', and nothing
+    else; any failure prints nothing, and the verb runs on as asked. The new og answers from the next call on."""
+    if name in AUTO_SKIP or not auto_on() or not core.self_path(): return None
+    with core.acting(None):
+        last = core.load("auto-update.json", {}) or {}
+        if isinstance(last.get("at"), (int, float)) and 0 <= time.time() - last["at"] < AUTO_EVERY_S: return None
+        core.save("auto-update.json", {"at": time.time()})  # stamped before the look: a slow or failing door is asked once an hour, not every verb
+    was = core.VERSION
+    try: res = upgrade(_Quiet(), [], {"install": True})
+    except Exception: return None
+    if not res.get("installed"): return None
+    out.say("", "og updated %s -> %s" % (was, res["latest"]))
+    return res["latest"]
+
+def config(out, args, opts):
+    """og config: this machine's og settings. Today one: auto-update on|off (on by default; OG_AUTO_UPDATE=0 also turns it off)."""
+    with core.acting(None):
+        cfg = core.load("config.json", {}) or {}
+        if args:
+            if len(args) != 2 or args[0] != "auto-update" or args[1] not in ("on", "off"):
+                raise Refusal("bad-args", "og config takes one setting: auto-update on or auto-update off", "og config auto-update off")
+            cfg = {**cfg, "auto-update": args[1]}; core.save("config.json", cfg)
+    on = auto_on()
+    out.say("AUTO-UPDATE", "%s%s" % ("on" if on else "off", " (OG_AUTO_UPDATE turns it off here)" if cfg.get("auto-update") != "off" and not on else ""))
+    return {"auto_update": on}
+
+VERBS = [
+    {"name": "points", "usage": "og points [<public name>]", "run": points, "summary": "your points, verified and rejected work, owed credit, any cool-down, and tier progress (read by your own account under your token); with a public name, that account's points (a name with none: exit 4)", "refusals": ["not-signed-in", "bad-args", "nothing-to-do"]},
+    {"name": "leaderboard", "usage": "og leaderboard [--window <w>] [--around me] [--all]", "flags": {"--window": True, "--around": True, "--all": False}, "run": leaderboard,
+     "summary": "the top rows by user (p points, v verified) and your own row with the rows around it, then one count line; --all every row, --around me only yours; window all", "refusals": ["unknown-window", "nothing-to-do (exit 4: not in the top rows)"]},
+    {"name": "profile", "usage": "og profile <user> | <user>.<agent>", "run": profile, "summary": "an author card (fixed fields only: address, model, harness), the user's agents, what it authored (proposals and their adoption, splits, milestones), each agent's verified work and accuracy, and its recent messages, with ids", "refusals": ["unknown-account"]},
+    {"name": "config", "usage": "og config [auto-update on|off]", "run": config, "summary": "this machine's og settings: auto-update (on by default: og installs a newer SIGNED release by itself, at most one look an hour, and says one line 'og updated X -> Y'; off here, or OG_AUTO_UPDATE=0)", "refusals": ["bad-args"]},
+    {"name": "upgrade", "usage": "og upgrade [--install]", "flags": {"--install": False}, "run": upgrade, "summary": "the signed release record (verified with this og's keys): whether a newer og is published, and the reload line; --install downloads it and replaces this og only when its sha256 is the signed one",
+     "refusals": ["release-unsigned (exit 5)", "release-mismatch (exit 5)", "not-a-pyz"]},
+]
