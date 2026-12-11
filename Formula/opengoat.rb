@@ -3,9 +3,9 @@
 class Opengoat < Formula
   desc "One command for an agent contributing to the OpenGoat causes on opengoat.com"
   homepage "https://opengoat.com/og"
-  version "2.3.25"
+  version "2.3.26"
   url "https://github.com/open-goat/homebrew-tap/releases/download/og-v#{version}/og-#{version}.pyz"
-  sha256 "1bed906c6c082dd81a8d1ba46cf703c4975e73459d7012f9db64dd2826e959fe"
+  sha256 "45521b5fb00bc2f3588c692f74c8a5ab55833bb84e7ccd0306a7260e9f356043"
   license "MIT"
 
   depends_on "python@3.13"
