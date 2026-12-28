@@ -1,0 +1,12 @@
+{
+  "about": "THE SPLIT SCREEN, ONE RULE: what a split envelope and each child text must be before anything is elaborated. Its rule of record is the split judge (engine/judge/split.mjs readEnvelope, splitShape, screen: it decides credit); og add --split and og propose-plan read this same file (og/opengoat/verbs/work.py split_shape, screen), bundled into og's release beside refusals.json, so the two can never count a child or read a shape differently. Change the rule here only.",
+  "text_cap": 2000,
+  "least_children": 2,
+  "child_keys": ["blocks", "text"],
+  "blocks_max": 64,
+  "hand_in_cap": {"about": "THE HAND-IN'S SIZE CAP: readEnvelope refuses an envelope over file_bytes + texts * (text_cap * text_char_bytes + text_bytes) + bytes before it parses it. The judge takes file_bytes and texts from its caps (fileBytes, the larger of splitChildren and planRows); og reads them here, and engine/judge/split.test.mjs holds them equal to causes/pnp/checker/adapter.mjs caps.",
+    "file_bytes": 1048576, "texts": 48, "text_char_bytes": 6, "text_bytes": 70, "bytes": 4096},
+  "hidden": [[0, 9], [11, 31], [127, 159], [173], [847], [1564], [4447, 4448], [6068, 6069], [6158], [8203, 8207],
+    [8232, 8238], [8288, 8303], [12644], [65024, 65039], [65279], [65440], [65529, 65531], [917504, 917631], [917760, 917999]],
+  "space": [[9, 13], [32], [160], [5760], [8192, 8202], [8232, 8233], [8239], [8287], [12288], [65279]]
+}
